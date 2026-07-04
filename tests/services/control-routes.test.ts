@@ -359,7 +359,7 @@ describe('control routes: simulation', () => {
     expect(fakeService.getSimulationMode()).toBe(true);
   });
 
-  it('/simulation/reset-balances closes simulated lots, clears sim pending rows and resets balances atomically', async () => {
+  it('/simulation/reset-balances purges simulated history by default, leaving live rows untouched', async () => {
     seedLot(1, 2, 140); // simulated lot
     seedLot(1, 3, 150); // simulated lot
     seedLot(0, 1, 145); // LIVE lot — must be untouched
@@ -386,22 +386,22 @@ describe('control routes: simulation', () => {
     expect(res.json.balances).toEqual({ sol: 5, usdc: 5000 });
     expect(res.json.lots_closed).toBe(2);
     expect(res.json.pending_cleared).toBe(1);
+    expect(res.json.fills_purged).toBeGreaterThan(0);
 
-    // Simulated lots closed; live lot untouched
-    const openLots = h.db
+    // Entire simulated ledger deleted; live rows untouched
+    expect((h.db.prepare('SELECT COUNT(*) AS n FROM fills WHERE simulated = 1').get() as { n: number }).n).toBe(0);
+    expect((h.db.prepare('SELECT COUNT(*) AS n FROM fills WHERE simulated = 0').get() as { n: number }).n).toBeGreaterThan(0);
+    const remainingLots = h.db
       .prepare(
-        `SELECT f.simulated AS simulated FROM lots l INNER JOIN fills f ON l.opened_fill_id = f.id
-         WHERE l.status IN ('OPEN', 'PARTIAL')`
+        `SELECT f.simulated AS simulated FROM lots l INNER JOIN fills f ON l.opened_fill_id = f.id`
       )
       .all() as Array<{ simulated: number }>;
-    expect(openLots).toEqual([{ simulated: 0 }]);
+    expect(remainingLots).toEqual([{ simulated: 0 }]);
 
-    // Sim pending row expired; live pending row untouched
-    const simPending = h.db
-      .prepare("SELECT resolved_at, resolution FROM pending_transactions WHERE signature = 'SIM_stale_1'")
-      .get() as { resolved_at: number | null; resolution: string | null };
-    expect(simPending.resolved_at).not.toBeNull();
-    expect(simPending.resolution).toBe('expired');
+    // Sim pending row deleted; live pending row untouched
+    expect(
+      h.db.prepare("SELECT id FROM pending_transactions WHERE signature = 'SIM_stale_1'").get()
+    ).toBeUndefined();
     const livePending = h.db
       .prepare("SELECT resolved_at FROM pending_transactions WHERE signature = 'LiveSig1111'")
       .get() as { resolved_at: number | null };
@@ -425,5 +425,39 @@ describe('control routes: simulation', () => {
     expect(state.position.x).toBe(0);
     expect(state.position.open_lots).toBe(0);
     expect(state.position.total_exposure_usdc).toBe(0);
+  });
+
+  it('/simulation/reset-balances with purge_history:false keeps fills and closes lots instead', async () => {
+    seedLot(1, 2, 140); // simulated lot
+    h.db
+      .prepare(
+        `INSERT INTO pending_transactions (signature, side, notional_usdc, created_at) VALUES ('SIM_stale_2', 'BUY', 50, ?)`
+      )
+      .run(Date.now());
+    fakeService.simulationMode = true;
+
+    const res = await post('/api/control/simulation/reset-balances', {
+      sol: 7,
+      usdc: 7000,
+      purge_history: false,
+    });
+
+    expect(res.status).toBe(200);
+    expect(res.json.fills_purged).toBe(0);
+
+    // History preserved: sim fills remain, lot closed rather than deleted
+    expect((h.db.prepare('SELECT COUNT(*) AS n FROM fills WHERE simulated = 1').get() as { n: number }).n).toBeGreaterThan(0);
+    const lot = h.db
+      .prepare(
+        `SELECT l.status AS status FROM lots l INNER JOIN fills f ON l.opened_fill_id = f.id WHERE f.simulated = 1`
+      )
+      .get() as { status: string };
+    expect(lot.status).toBe('CLOSED');
+
+    // Sim pending row expired in place, not deleted
+    const pending = h.db
+      .prepare("SELECT resolution FROM pending_transactions WHERE signature = 'SIM_stale_2'")
+      .get() as { resolution: string | null };
+    expect(pending.resolution).toBe('expired');
   });
 });

@@ -947,37 +947,68 @@ export function createControlRouter(): Router {
 
   /**
    * POST /api/control/simulation/reset-balances
-   * Full simulation reset: atomically close all simulated open/partial lots,
-   * clear stale simulated pending rows and set the simulated wallet
-   * balances, then zero the state position when running in simulation mode.
+   * Full simulation reset. By default (purge_history !== false) this deletes
+   * the ENTIRE simulated trade history — realizations, lots, pending rows,
+   * fills — so P&L and win-rate statistics restart from a true zero; pass
+   * purge_history: false to keep history and only close lots. Balances are
+   * reset either way, and the state position is zeroed in simulation mode.
    */
   router.post('/simulation/reset-balances', (req: Request, res: Response): void => {
     try {
-      const { sol, usdc } = req.body;
+      const { sol, usdc, purge_history } = req.body;
       const db = getDatabase();
 
       // Use provided values or defaults
       const solBalance = typeof sol === 'number' ? sol : 10.0;
       const usdcBalance = typeof usdc === 'number' ? usdc : 10000.0;
+      const purge = purge_history !== false;
       const now = Date.now();
 
-      const { lotsClosed, pendingCleared } = db.transaction(() => {
-        // Close every simulated open/partial lot (identified via the opening
-        // fill's simulated flag — lots carry no flag of their own)
-        const lotsResult = db.prepare(`
-          UPDATE lots
-          SET status = 'CLOSED', closed_at = ?
-          WHERE status IN ('OPEN', 'PARTIAL')
-            AND opened_fill_id IN (SELECT id FROM fills WHERE simulated = 1)
-        `).run(now);
+      const { lotsClosed, pendingCleared, fillsPurged, realizationsPurged } = db.transaction(() => {
+        let fillsPurgedCount = 0;
+        let realizationsPurgedCount = 0;
+        let lotsResult: { changes: number };
+        let pendingResult: { changes: number };
 
-        // Expire any stale simulated pending rows (the sim path does not
-        // create them, but legacy data must not block the pending gate)
-        const pendingResult = db.prepare(`
-          UPDATE pending_transactions
-          SET resolved_at = ?, resolution = 'expired'
-          WHERE resolved_at IS NULL AND signature LIKE 'SIM\\_%' ESCAPE '\\'
-        `).run(now);
+        if (purge) {
+          // Delete the whole simulated ledger, children first (realizations
+          // reference fills/lots; lots reference their opening fill).
+          realizationsPurgedCount = db.prepare(`
+            DELETE FROM realizations
+            WHERE sell_fill_id IN (SELECT id FROM fills WHERE simulated = 1)
+          `).run().changes;
+
+          lotsResult = db.prepare(`
+            DELETE FROM lots
+            WHERE opened_fill_id IN (SELECT id FROM fills WHERE simulated = 1)
+          `).run();
+
+          pendingResult = db.prepare(`
+            DELETE FROM pending_transactions
+            WHERE signature LIKE 'SIM\\_%' ESCAPE '\\'
+          `).run();
+
+          fillsPurgedCount = db.prepare(`
+            DELETE FROM fills WHERE simulated = 1
+          `).run().changes;
+        } else {
+          // Close every simulated open/partial lot (identified via the opening
+          // fill's simulated flag — lots carry no flag of their own)
+          lotsResult = db.prepare(`
+            UPDATE lots
+            SET status = 'CLOSED', closed_at = ?
+            WHERE status IN ('OPEN', 'PARTIAL')
+              AND opened_fill_id IN (SELECT id FROM fills WHERE simulated = 1)
+          `).run(now);
+
+          // Expire any stale simulated pending rows (the sim path does not
+          // create them, but legacy data must not block the pending gate)
+          pendingResult = db.prepare(`
+            UPDATE pending_transactions
+            SET resolved_at = ?, resolution = 'expired'
+            WHERE resolved_at IS NULL AND signature LIKE 'SIM\\_%' ESCAPE '\\'
+          `).run(now);
+        }
 
         db.prepare(`
           INSERT INTO simulated_wallet (id, sol_balance, usdc_balance, last_updated)
@@ -995,17 +1026,27 @@ export function createControlRouter(): Router {
           now,
           'SIM_RESET',
           'WARN',
-          'Simulation reset: simulated lots closed, balances reset',
+          purge
+            ? 'Simulation reset: simulated trade history purged, balances reset'
+            : 'Simulation reset: simulated lots closed, balances reset',
           'api:control',
           JSON.stringify({
             sol: solBalance,
             usdc: usdcBalance,
+            purge_history: purge,
             lots_closed: lotsResult.changes,
             pending_cleared: pendingResult.changes,
+            fills_purged: fillsPurgedCount,
+            realizations_purged: realizationsPurgedCount,
           })
         );
 
-        return { lotsClosed: lotsResult.changes, pendingCleared: pendingResult.changes };
+        return {
+          lotsClosed: lotsResult.changes,
+          pendingCleared: pendingResult.changes,
+          fillsPurged: fillsPurgedCount,
+          realizationsPurged: realizationsPurgedCount,
+        };
       })();
 
       // Reflect the flat simulated position in state.json when the engine is
@@ -1019,7 +1060,7 @@ export function createControlRouter(): Router {
       }
 
       logger.info(
-        { sol: solBalance, usdc: usdcBalance, lotsClosed, pendingCleared },
+        { sol: solBalance, usdc: usdcBalance, lotsClosed, pendingCleared, fillsPurged, realizationsPurged },
         'Simulation reset complete'
       );
 
@@ -1031,6 +1072,8 @@ export function createControlRouter(): Router {
         },
         lots_closed: lotsClosed,
         pending_cleared: pendingCleared,
+        fills_purged: fillsPurged,
+        realizations_purged: realizationsPurged,
         timestamp: Date.now(),
       });
     } catch (error) {
