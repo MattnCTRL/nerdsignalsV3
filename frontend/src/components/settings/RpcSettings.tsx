@@ -17,7 +17,9 @@ export function RpcSettings({ rpc, onSaved }: { rpc: MaskedSettings['rpc']; onSa
   const [heliusKey, setHeliusKey] = useState('');
   const [primaryEndpoint, setPrimaryEndpoint] = useState('');
   const [commitment, setCommitment] = useState<Commitment>((rpc.commitment as Commitment) || 'confirmed');
-  const [fallbacksText, setFallbacksText] = useState(rpc.fallbackEndpoints.join('\n'));
+  // Starts empty — current fallbacks are shown masked (read-only) below; typing
+  // here replaces them. This avoids sending masked bullets back on save.
+  const [fallbacksText, setFallbacksText] = useState('');
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [force, setForce] = useState(false);
   const [busy, setBusy] = useState<'idle' | 'testing' | 'saving'>('idle');
@@ -52,7 +54,9 @@ export function RpcSettings({ rpc, onSaved }: { rpc: MaskedSettings['rpc']; onSa
       const result = await infraSettingsAPI.updateRpc({
         ...candidate(),
         commitment,
-        fallbackEndpoints: parsedFallbacks(),
+        // Only replace fallbacks when the user actually entered some; blank
+        // leaves the stored list untouched.
+        fallbackEndpoints: fallbacksText.trim() ? parsedFallbacks() : undefined,
         force,
       });
       setSaveResult(result);
@@ -119,11 +123,20 @@ export function RpcSettings({ rpc, onSaved }: { rpc: MaskedSettings['rpc']; onSa
               </div>
               <div>
                 <label className="block text-sm font-semibold text-gray-300 mb-1">Fallback endpoints</label>
+                {rpc.fallbackEndpoints.length > 0 && (
+                  <ul className="mb-1.5 space-y-0.5">
+                    {rpc.fallbackEndpoints.map((ep, i) => (
+                      <li key={i} className="text-xs font-mono text-gray-400 truncate" title={ep}>
+                        {ep}
+                      </li>
+                    ))}
+                  </ul>
+                )}
                 <textarea
                   rows={2}
                   value={fallbacksText}
                   onChange={(e) => setFallbacksText(e.target.value)}
-                  placeholder="One URL per line"
+                  placeholder="One URL per line — leave blank to keep current"
                   className={inputClasses}
                   disabled={disabled}
                 />

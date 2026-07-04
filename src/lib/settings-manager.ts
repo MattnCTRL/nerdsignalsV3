@@ -144,7 +144,9 @@ export function getMaskedSettings(): MaskedSettings {
       primaryHost: hostOf(cfg.rpc.primary_endpoint),
       heliusKeyMasked: maskTail(heliusKey),
       heliusKeyConfigured: Boolean(heliusKey && !heliusKey.startsWith('YOUR_')),
-      fallbackEndpoints: cfg.rpc.fallback_endpoints,
+      // Fallback endpoints can themselves embed an api-key (e.g. a second
+      // Helius URL) — mask each one so no secret leaves the server in the clear.
+      fallbackEndpoints: cfg.rpc.fallback_endpoints.map(maskEndpoint),
       commitment: cfg.rpc.commitment,
     },
     jupiter: {
@@ -344,7 +346,17 @@ export function resolveRpcEndpoint(update: RpcUpdate): string {
   return current.rpc.primary_endpoint;
 }
 
+/** Guard against a masked display value being saved back verbatim (••••…). */
+function assertUnmasked(value: string | undefined): void {
+  if (value && value.includes('•')) {
+    throw new Error('Refusing to save a masked value — re-enter the full endpoint URL');
+  }
+}
+
 export function updateRpcSettings(update: RpcUpdate): { version: number; settings: MaskedSettings } {
+  assertUnmasked(update.primaryEndpoint);
+  update.fallbackEndpoints?.forEach(assertUnmasked);
+
   const current = readConfigFromDisk();
   const primary = resolveRpcEndpoint(update);
   const updated: Config = {
