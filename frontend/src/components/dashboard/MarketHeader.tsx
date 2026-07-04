@@ -127,9 +127,11 @@ export function MarketHeader() {
     <div className="flex-none h-16 px-6 flex items-center justify-between bg-gray-900/60 backdrop-blur-xl border-b border-blue-500/20 shadow-[0_4px_20px_rgba(59,130,246,0.1)]">
       {/* Left: Brand */}
       <div className="flex items-center gap-3">
-        <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-blue-500 to-purple-600 flex items-center justify-center font-bold text-sm shadow-[0_0_20px_rgba(59,130,246,0.5)]">
-          NS
-        </div>
+        <img
+          src="/nerdsignals.png"
+          alt="NerdSignals"
+          className="w-9 h-9 rounded-lg shadow-[0_0_20px_rgba(59,130,246,0.5)]"
+        />
         <span className="text-lg font-bold bg-gradient-to-r from-blue-400 to-purple-400 bg-clip-text text-transparent">
           NerdSignals
         </span>
