@@ -130,7 +130,7 @@ export function MarketHeader() {
         <img
           src="/nerdsignals.png"
           alt="NerdSignals"
-          className="w-9 h-9 rounded-lg shadow-[0_0_20px_rgba(59,130,246,0.5)]"
+          className="w-9 h-9 [filter:drop-shadow(0_0_8px_rgba(59,130,246,0.45))] [image-rendering:pixelated]"
         />
         <span className="text-lg font-bold bg-gradient-to-r from-blue-400 to-purple-400 bg-clip-text text-transparent">
           NerdSignals
