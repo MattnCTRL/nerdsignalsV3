@@ -74,9 +74,23 @@ function getLastActivity(service: keyof typeof SERVICE_CONFIG): number | null {
         return null;
       }
 
-    case 'trading_runner':
-      // Check last execution timestamp
+    case 'trading_runner': {
+      // Loop liveness, not last trade: the engine records every algorithm
+      // evaluation, and long tradeless stretches are correct behavior
+      // (profit/entry gates holding). Fall back to the last execution.
+      try {
+        const db = getDatabase();
+        const row = db
+          .prepare('SELECT MAX(timestamp) AS ts FROM algorithm_executions')
+          .get() as { ts: number | null };
+        if (row?.ts) {
+          return Math.max(row.ts, state.last_execution?.timestamp ?? 0);
+        }
+      } catch {
+        // fall through to last execution
+      }
       return state.last_execution.timestamp;
+    }
 
     case 'api_server':
       // API server is always considered active if this code is running
@@ -119,7 +133,16 @@ function getErrorCounts(service: string, lookbackMs: number = 300000): { errors:
 function calculateHealthStatus(service: keyof typeof SERVICE_CONFIG): ServiceHealth {
   const config = SERVICE_CONFIG[service];
   const lastActivity = getLastActivity(service);
-  const { errors, warnings } = getErrorCounts(service);
+  const { errors } = getErrorCounts(service);
+
+  // A deliberately stopped or paused engine is not degraded — inactivity
+  // only counts against services that are supposed to be acting.
+  if (service === 'trading_runner') {
+    const status = getState().status;
+    if (status !== 'running') {
+      return errors >= config.errorThreshold ? 'unhealthy' : 'healthy';
+    }
+  }
 
   // If no activity data, return unknown
   if (lastActivity === null) {
@@ -135,13 +158,14 @@ function calculateHealthStatus(service: keyof typeof SERVICE_CONFIG): ServiceHea
   // Check error threshold
   const hasExcessiveErrors = errors >= config.errorThreshold;
 
-  // Determine health status
+  // Determine health status. Warnings alone never degrade a service —
+  // gates and skips log warnings as part of normal operation.
   if (hasExcessiveErrors) {
     return 'unhealthy'; // Too many errors
   } else if (isStale) {
     return 'degraded'; // No recent activity
-  } else if (errors > 0 || warnings > config.errorThreshold / 2) {
-    return 'degraded'; // Some errors or many warnings
+  } else if (errors > 0) {
+    return 'degraded'; // Some errors
   } else {
     return 'healthy'; // All good
   }

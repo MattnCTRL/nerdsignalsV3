@@ -143,7 +143,10 @@ export function createStateRouter(): Router {
       const lastQuoteTime = getLastTimestamp('quotes');
       const lastEmaTime = getLastTimestamp('ema_history');
       const lastVolTime = getLastTimestamp('volatility_history');
-      const lastExecTime = state.last_execution.timestamp;
+      // Loop liveness for the runner: every algorithm evaluation counts as
+      // activity; tradeless stretches are normal under the entry/profit gates.
+      const lastLoopTime = getLastTimestamp('algorithm_executions');
+      const lastExecTime = Math.max(lastLoopTime ?? 0, state.last_execution.timestamp ?? 0) || null;
 
       const services = {
         price_ingestor: {

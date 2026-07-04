@@ -120,12 +120,13 @@ export function NodeDetailsPanel({ node, onClose }: NodeDetailsPanelProps) {
           </div>
         )}
 
-        {/* Last Update */}
-        {node.metadata?.lastUpdate && (
+        {/* Last Update — timestamps arrive as epoch ms, sometimes stringified;
+            new Date("1783186923310") is Invalid Date, so coerce to number */}
+        {node.metadata?.lastUpdate && Number.isFinite(Number(node.metadata.lastUpdate)) && (
           <div>
             <label className="text-xs text-gray-400 uppercase tracking-wider">Last Update</label>
             <p className="text-sm text-gray-300 mt-1">
-              {new Date(node.metadata.lastUpdate).toLocaleString()}
+              {new Date(Number(node.metadata.lastUpdate)).toLocaleString()}
             </p>
           </div>
         )}
