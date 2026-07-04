@@ -4,29 +4,65 @@
  */
 
 import { useState, useEffect } from 'react';
-import { Card } from '@/components/common/Card';
-import { Button } from '@/components/common/Button';
-import { Badge } from '@/components/common/Badge';
-import { Loading } from '@/components/common/Loading';
+import { ConfigCard, ConfigButton, ConfigBadge, ConfigLoading } from '../ConfigUI';
+
+interface SimulationBalances {
+  sol: number | null;
+  usdc: number | null;
+  last_updated: number | null;
+}
 
 interface SimulationStatus {
   enabled: boolean;
-  active: boolean;
-  balances: {
-    sol: number;
-    usdc: number;
-    last_updated: number;
-  } | null;
-  config?: {
-    enabled: boolean;
-    initial_sol_balance: number;
-    initial_usdc_balance: number;
-    use_real_slippage: boolean;
-    slippage_bps_override: number | null;
-    simulate_transaction_failures: boolean;
-    failure_rate_pct: number;
+  balances: SimulationBalances | null;
+  config: {
+    enabled?: boolean;
+    initial_sol_balance?: number;
+    initial_usdc_balance?: number;
+    use_real_slippage?: boolean;
+    slippage_bps_override?: number | null;
+    simulate_transaction_failures?: boolean;
+    failure_rate_pct?: number;
     trade_delay_ms?: number;
   } | null;
+}
+
+function asFiniteNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+/**
+ * Normalize the /api/control/simulation/status response.
+ *
+ * The response shape has drifted over time: the current backend returns
+ * top-level `enabled`/`active` plus `balances: { sol, usdc, last_updated }`,
+ * while older builds used `simulated_balances` with `sol_balance`/`usdc_balance`
+ * keys. Reading a single hard-coded path is what left the status card empty,
+ * so accept every known shape and fall back to null (rendered as an em dash).
+ */
+export function normalizeSimulationStatus(raw: any): SimulationStatus {
+  const rawBalances = raw?.balances ?? raw?.simulated_balances ?? null;
+
+  const balances: SimulationBalances | null = rawBalances
+    ? {
+        sol: asFiniteNumber(rawBalances.sol) ?? asFiniteNumber(rawBalances.sol_balance),
+        usdc: asFiniteNumber(rawBalances.usdc) ?? asFiniteNumber(rawBalances.usdc_balance),
+        last_updated: asFiniteNumber(rawBalances.last_updated),
+      }
+    : null;
+
+  return {
+    enabled: Boolean(raw?.enabled ?? raw?.active ?? raw?.config?.enabled ?? false),
+    balances,
+    config: raw?.config ?? null,
+  };
+}
+
+function formatTimestamp(timestamp: number | null | undefined): string {
+  if (typeof timestamp !== 'number' || !Number.isFinite(timestamp) || timestamp <= 0) {
+    return '—';
+  }
+  return new Date(timestamp).toLocaleString();
 }
 
 export function SimulationConfig() {
@@ -41,6 +77,7 @@ export function SimulationConfig() {
   const [tradeDelayMs, setTradeDelayMs] = useState<string>('0');
   const [simulateFailures, setSimulateFailures] = useState(false);
   const [failureRate, setFailureRate] = useState<string>('0');
+  const [formInitialized, setFormInitialized] = useState(false);
 
   useEffect(() => {
     fetchSimulationStatus();
@@ -50,14 +87,17 @@ export function SimulationConfig() {
   }, []);
 
   useEffect(() => {
-    if (simStatus?.config) {
-      setSolBalance(simStatus.config.initial_sol_balance.toString());
-      setUsdcBalance(simStatus.config.initial_usdc_balance.toString());
+    // Seed the form once from server config; don't clobber in-progress edits
+    // on every poll.
+    if (simStatus?.config && !formInitialized) {
+      setSolBalance((simStatus.config.initial_sol_balance ?? 10).toString());
+      setUsdcBalance((simStatus.config.initial_usdc_balance ?? 10000).toString());
       setTradeDelayMs((simStatus.config.trade_delay_ms ?? 0).toString());
-      setSimulateFailures(simStatus.config.simulate_transaction_failures);
-      setFailureRate(simStatus.config.failure_rate_pct.toString());
+      setSimulateFailures(simStatus.config.simulate_transaction_failures ?? false);
+      setFailureRate((simStatus.config.failure_rate_pct ?? 0).toString());
+      setFormInitialized(true);
     }
-  }, [simStatus]);
+  }, [simStatus, formInitialized]);
 
   const fetchSimulationStatus = async () => {
     try {
@@ -73,7 +113,7 @@ export function SimulationConfig() {
         throw new Error(result.error || 'Failed to load simulation status');
       }
 
-      setSimStatus(result);
+      setSimStatus(normalizeSimulationStatus(result));
       console.info('[SimulationConfig] Simulation status updated', result);
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : 'Failed to load simulation status';
@@ -181,8 +221,14 @@ export function SimulationConfig() {
   };
 
   if (isLoading) {
-    return <Loading />;
+    return <ConfigLoading text="Loading simulation status..." />;
   }
+
+  const inputClasses =
+    'w-full px-3 py-2 bg-gray-800/60 border border-blue-500/30 rounded-lg text-sm font-mono text-gray-200 placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-blue-500/50 focus:border-blue-500 disabled:opacity-50 disabled:cursor-not-allowed';
+
+  const solText = simStatus?.balances?.sol != null ? `${simStatus.balances.sol.toFixed(4)} SOL` : '—';
+  const usdcText = simStatus?.balances?.usdc != null ? `$${simStatus.balances.usdc.toFixed(2)}` : '—';
 
   return (
     <div className="space-y-6">
@@ -195,44 +241,38 @@ export function SimulationConfig() {
       )}
 
       {/* Simulation Mode Status */}
-      <Card title="Simulation Mode Status">
+      <ConfigCard title="Simulation Mode Status">
         <div className="space-y-4">
           <div className="flex items-center justify-between">
             <span className="text-sm text-gray-300">Simulation Mode:</span>
-            {simStatus?.enabled ? (
-              <Badge variant="success">Enabled</Badge>
+            {simStatus == null ? (
+              <span className="text-sm font-mono text-gray-400">—</span>
+            ) : simStatus.enabled ? (
+              <ConfigBadge variant="success">ON</ConfigBadge>
             ) : (
-              <Badge variant="default">Disabled</Badge>
+              <ConfigBadge variant="default">OFF</ConfigBadge>
             )}
           </div>
 
-          {simStatus?.balances && (
-            <>
-              <div className="flex items-center justify-between">
-                <span className="text-sm text-gray-300">Simulated SOL Balance:</span>
-                <span className="text-sm font-mono font-semibold text-white">
-                  {simStatus.balances.sol.toFixed(4)} SOL
-                </span>
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-sm text-gray-300">Simulated USDC Balance:</span>
-                <span className="text-sm font-mono font-semibold text-white">
-                  ${simStatus.balances.usdc.toFixed(2)}
-                </span>
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-sm text-gray-300">Last Updated:</span>
-                <span className="text-sm font-mono text-gray-300">
-                  {new Date(simStatus.balances.last_updated).toLocaleString()}
-                </span>
-              </div>
-            </>
-          )}
+          <div className="flex items-center justify-between">
+            <span className="text-sm text-gray-300">Simulated SOL Balance:</span>
+            <span className="text-sm font-mono font-semibold text-blue-400">{solText}</span>
+          </div>
+          <div className="flex items-center justify-between">
+            <span className="text-sm text-gray-300">Simulated USDC Balance:</span>
+            <span className="text-sm font-mono font-semibold text-green-400">{usdcText}</span>
+          </div>
+          <div className="flex items-center justify-between">
+            <span className="text-sm text-gray-300">Last Updated:</span>
+            <span className="text-sm font-mono text-gray-300">
+              {formatTimestamp(simStatus?.balances?.last_updated)}
+            </span>
+          </div>
         </div>
-      </Card>
+      </ConfigCard>
 
       {/* Wallet Configuration */}
-      <Card title="Wallet Configuration">
+      <ConfigCard title="Wallet Configuration">
         <div className="space-y-4">
           <div>
             <label className="block text-sm font-semibold text-gray-300 mb-1">
@@ -244,7 +284,7 @@ export function SimulationConfig() {
               min="0"
               value={solBalance}
               onChange={(e) => setSolBalance(e.target.value)}
-              className="w-full px-3 py-2 bg-gray-800/60 border border-blue-500/30 rounded-lg text-sm font-mono text-gray-200 focus:ring-2 focus:ring-blue-500/50 focus:border-blue-500"
+              className={inputClasses}
               disabled={isSaving}
             />
             <p className="text-xs text-gray-400 mt-1">
@@ -262,7 +302,7 @@ export function SimulationConfig() {
               min="0"
               value={usdcBalance}
               onChange={(e) => setUsdcBalance(e.target.value)}
-              className="w-full px-3 py-2 bg-gray-800/60 border border-blue-500/30 rounded-lg text-sm font-mono text-gray-200 focus:ring-2 focus:ring-blue-500/50 focus:border-blue-500"
+              className={inputClasses}
               disabled={isSaving}
             />
             <p className="text-xs text-gray-400 mt-1">
@@ -270,19 +310,25 @@ export function SimulationConfig() {
             </p>
           </div>
 
-          <Button
-            onClick={handleResetBalances}
-            variant="secondary"
-            size="sm"
-            disabled={isSaving}
-          >
-            {isSaving ? 'Resetting...' : 'Reset Balances Now'}
-          </Button>
+          <div className="pt-2 border-t border-blue-500/20">
+            <p className="text-xs text-amber-400/90 mb-2 font-semibold">
+              Destructive: overwrites the current simulated balances with the values above and
+              purges the simulated trade history (P&amp;L and win-rate statistics restart from zero).
+            </p>
+            <ConfigButton
+              onClick={handleResetBalances}
+              variant="warning"
+              size="sm"
+              disabled={isSaving}
+            >
+              {isSaving ? 'Resetting...' : 'Reset Balances Now'}
+            </ConfigButton>
+          </div>
         </div>
-      </Card>
+      </ConfigCard>
 
       {/* Trade Simulation Settings */}
-      <Card title="Trade Simulation Settings">
+      <ConfigCard title="Trade Simulation Settings">
         <div className="space-y-4">
           <div>
             <label className="block text-sm font-semibold text-gray-300 mb-1">
@@ -294,7 +340,7 @@ export function SimulationConfig() {
               min="0"
               value={tradeDelayMs}
               onChange={(e) => setTradeDelayMs(e.target.value)}
-              className="w-full px-3 py-2 bg-gray-800/60 border border-blue-500/30 rounded-lg text-sm font-mono text-gray-200 focus:ring-2 focus:ring-blue-500/50 focus:border-blue-500"
+              className={inputClasses}
               disabled={isSaving}
             />
             <p className="text-xs text-gray-400 mt-1">
@@ -308,7 +354,7 @@ export function SimulationConfig() {
               id="simulateFailures"
               checked={simulateFailures}
               onChange={(e) => setSimulateFailures(e.target.checked)}
-              className="w-4 h-4 text-blue-600 border-gray-300 rounded focus:ring-blue-500"
+              className="w-4 h-4 rounded bg-gray-800 border-gray-600 text-blue-500 accent-blue-500 focus:ring-2 focus:ring-blue-500/50"
               disabled={isSaving}
             />
             <label htmlFor="simulateFailures" className="text-sm font-semibold text-gray-300">
@@ -328,7 +374,7 @@ export function SimulationConfig() {
                 max="100"
                 value={failureRate}
                 onChange={(e) => setFailureRate(e.target.value)}
-                className="w-full px-3 py-2 bg-gray-800/60 border border-blue-500/30 rounded-lg text-sm font-mono text-gray-200 focus:ring-2 focus:ring-blue-500/50 focus:border-blue-500"
+                className={inputClasses}
                 disabled={isSaving}
               />
               <p className="text-xs text-gray-400 mt-1">
@@ -337,16 +383,16 @@ export function SimulationConfig() {
             </div>
           )}
         </div>
-      </Card>
+      </ConfigCard>
 
       {/* Save Configuration */}
       <div className="flex justify-end space-x-3">
-        <Button onClick={fetchSimulationStatus} variant="secondary" disabled={isSaving}>
+        <ConfigButton onClick={fetchSimulationStatus} variant="secondary" disabled={isSaving}>
           Refresh
-        </Button>
-        <Button onClick={handleSaveConfig} variant="primary" disabled={isSaving}>
+        </ConfigButton>
+        <ConfigButton onClick={handleSaveConfig} variant="primary" disabled={isSaving}>
           {isSaving ? 'Saving...' : 'Save Configuration'}
-        </Button>
+        </ConfigButton>
       </div>
     </div>
   );

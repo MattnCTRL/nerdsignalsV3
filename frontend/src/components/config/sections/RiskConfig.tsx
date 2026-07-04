@@ -4,7 +4,7 @@
  */
 
 import { FormField } from '../FormField';
-import { Badge } from '@/components/common/Badge';
+import { ConfigBadge } from '../ConfigUI';
 
 interface RiskConfigProps {
   config: {
@@ -54,7 +54,7 @@ export function RiskConfig({ config, onUpdate }: RiskConfigProps) {
       <div>
         <div className="flex items-center justify-between mb-4 pb-2 border-b border-blue-500/30">
           <h4 className="text-md font-bold text-blue-400">Position Limits</h4>
-          <Badge variant="danger">Hard Limits</Badge>
+          <ConfigBadge variant="danger">Hard Limits</ConfigBadge>
         </div>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <FormField
@@ -110,7 +110,7 @@ export function RiskConfig({ config, onUpdate }: RiskConfigProps) {
       <div>
         <div className="flex items-center justify-between mb-4 pb-2 border-b border-blue-500/30">
           <h4 className="text-md font-bold text-blue-400">Circuit Breakers</h4>
-          <Badge variant="warning">Auto-Pause Triggers</Badge>
+          <ConfigBadge variant="warning">Auto-Pause Triggers</ConfigBadge>
         </div>
         <div className="p-3 bg-blue-500/10 border border-blue-500/30 rounded-lg text-blue-300 shadow-[0_0_20px_rgba(59,130,246,0.15)] text-xs mb-4">
           <p className="font-bold mb-1 text-gray-200">How Circuit Breakers Work:</p>

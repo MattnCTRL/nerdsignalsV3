@@ -85,8 +85,8 @@ export function ExecutionConfig({ config, onUpdate }: ExecutionConfigProps) {
             label="Minimum Trade Size"
             value={config.min_trade_usdc}
             onChange={(v) => handleNestedUpdate('root', 'min_trade_usdc', v)}
-            step={50}
-            min={100}
+            step={5}
+            min={1}
             unit="USDC"
             description="Smallest trade that will be executed"
           />
@@ -155,13 +155,13 @@ export function ExecutionConfig({ config, onUpdate }: ExecutionConfigProps) {
             <select
               value={config.confirmation.commitment}
               onChange={(e) => handleNestedUpdate('confirmation', 'commitment', e.target.value)}
-              className="w-full px-3 py-2 border border-gray-300 rounded-md text-sm focus:ring-blue-500 focus:border-blue-500"
+              className="w-full px-3 py-2 bg-gray-800/60 border border-blue-500/30 rounded-lg text-sm text-gray-200 focus:outline-none focus:ring-2 focus:ring-blue-500/50 focus:border-blue-500"
             >
               <option value="processed">Processed (Fastest)</option>
               <option value="confirmed">Confirmed (Recommended)</option>
               <option value="finalized">Finalized (Slowest, Most Secure)</option>
             </select>
-            <p className="text-xs text-gray-500">
+            <p className="text-xs text-gray-400">
               Higher levels = slower but more secure confirmations
             </p>
           </div>

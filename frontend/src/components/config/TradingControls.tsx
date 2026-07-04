@@ -4,21 +4,23 @@
  */
 
 import { useState, useEffect } from 'react';
-import { Button } from '@/components/common/Button';
-import { Badge } from '@/components/common/Badge';
-import { Loading } from '@/components/common/Loading';
+import { ConfigButton, ConfigBadge, ConfigLoading } from './ConfigUI';
 
 interface SystemStatus {
   status: 'running' | 'paused' | 'stopped' | 'unknown';
-  position: {
-    x: number;
-    x_target: number;
-    exposure_usdc: number;
-    open_lots: number;
+  position?: {
+    x?: number;
+    x_target?: number;
+    /** Current backend reports total_exposure_usdc; older builds used exposure_usdc */
+    exposure_usdc?: number;
+    total_exposure_usdc?: number;
+    open_lots?: number;
   };
   last_execution?: {
     timestamp: number;
-    success: boolean;
+    /** Not present in the current state shape; derived from orders_executed when absent */
+    success?: boolean;
+    orders_executed?: number;
   };
   halt_reason?: string | null;
   flatten_mode?: boolean;
@@ -151,16 +153,16 @@ export function TradingControls() {
   };
 
   if (isLoading) {
-    return <Loading />;
+    return <ConfigLoading text="Loading system status..." />;
   }
 
   if (!systemStatus) {
     return (
       <div className="text-gray-300 text-sm">
         <p>System status unavailable</p>
-        <Button onClick={fetchStatus} variant="secondary" className="mt-4" size="sm">
+        <ConfigButton onClick={fetchStatus} variant="secondary" className="mt-4" size="sm">
           Retry
-        </Button>
+        </ConfigButton>
       </div>
     );
   }
@@ -168,13 +170,13 @@ export function TradingControls() {
   const getStatusBadge = () => {
     switch (systemStatus.status) {
       case 'running':
-        return <Badge variant="success">Running</Badge>;
+        return <ConfigBadge variant="success">Running</ConfigBadge>;
       case 'paused':
-        return <Badge variant="warning">Paused</Badge>;
+        return <ConfigBadge variant="warning">Paused</ConfigBadge>;
       case 'stopped':
-        return <Badge variant="danger">Stopped</Badge>;
+        return <ConfigBadge variant="danger">Stopped</ConfigBadge>;
       default:
-        return <Badge variant="default">Unknown</Badge>;
+        return <ConfigBadge variant="default">Unknown</ConfigBadge>;
     }
   };
 
@@ -226,13 +228,13 @@ export function TradingControls() {
             <div className="flex items-center justify-between">
               <span className="text-sm text-gray-300">Exposure:</span>
               <span className="text-sm font-mono font-semibold text-green-400">
-                ${(systemStatus.position?.exposure_usdc ?? 0).toFixed(2)}
+                ${(systemStatus.position?.exposure_usdc ?? systemStatus.position?.total_exposure_usdc ?? 0).toFixed(2)}
               </span>
             </div>
             <div className="flex items-center justify-between">
               <span className="text-sm text-gray-300">Open Lots:</span>
               <span className="text-sm font-mono font-semibold text-cyan-400">
-                {systemStatus.position.open_lots}
+                {systemStatus.position?.open_lots ?? '—'}
               </span>
             </div>
           </div>
@@ -251,10 +253,19 @@ export function TradingControls() {
               </div>
               <div className="flex items-center justify-between">
                 <span className="text-sm text-gray-300">Status:</span>
-                {systemStatus.last_execution.success ? (
-                  <Badge variant="success">Success</Badge>
+                {typeof systemStatus.last_execution.success === 'boolean' ? (
+                  systemStatus.last_execution.success ? (
+                    <ConfigBadge variant="success">Success</ConfigBadge>
+                  ) : (
+                    <ConfigBadge variant="danger">Failed</ConfigBadge>
+                  )
+                ) : typeof systemStatus.last_execution.orders_executed === 'number' ? (
+                  <ConfigBadge variant="info">
+                    {systemStatus.last_execution.orders_executed} order
+                    {systemStatus.last_execution.orders_executed === 1 ? '' : 's'} executed
+                  </ConfigBadge>
                 ) : (
-                  <Badge variant="danger">Failed</Badge>
+                  <ConfigBadge variant="default">—</ConfigBadge>
                 )}
               </div>
             </div>
@@ -280,44 +291,44 @@ export function TradingControls() {
         {/* Main controls */}
         <div className="flex flex-wrap gap-3 mb-6">
           {systemStatus.status === 'paused' && (
-            <Button
+            <ConfigButton
               onClick={() => setShowConfirm('resume')}
               variant="primary"
               disabled={isExecuting}
             >
               Resume Trading
-            </Button>
+            </ConfigButton>
           )}
 
           {systemStatus.status === 'running' && (
-            <Button
+            <ConfigButton
               onClick={() => setShowConfirm('pause')}
               variant="secondary"
               disabled={isExecuting}
             >
               Pause Trading
-            </Button>
+            </ConfigButton>
           )}
 
-          <Button
+          <ConfigButton
             onClick={() => setShowConfirm('stop')}
             variant="danger"
             disabled={isExecuting}
           >
             Stop & Exit All
-          </Button>
+          </ConfigButton>
 
-          <Button
+          <ConfigButton
             onClick={() => setShowTargetForm(!showTargetForm)}
             variant="secondary"
             disabled={isExecuting}
           >
             Set Target Position
-          </Button>
+          </ConfigButton>
 
-          <Button onClick={fetchStatus} variant="secondary" disabled={isExecuting} size="sm">
+          <ConfigButton onClick={fetchStatus} variant="secondary" disabled={isExecuting} size="sm">
             Refresh Status
-          </Button>
+          </ConfigButton>
         </div>
 
         {/* Confirmation dialogs */}
@@ -349,15 +360,15 @@ export function TradingControls() {
                 />
               </div>
               <div className="flex gap-2">
-                <Button
+                <ConfigButton
                   onClick={() => executeAction(showConfirm as 'pause' | 'resume' | 'stop', confirmReason)}
                   variant={showConfirm === 'stop' ? 'danger' : 'primary'}
                   disabled={isExecuting}
                   size="sm"
                 >
                   {isExecuting ? 'Executing...' : `Confirm ${showConfirm.charAt(0).toUpperCase() + showConfirm.slice(1)}`}
-                </Button>
-                <Button
+                </ConfigButton>
+                <ConfigButton
                   onClick={() => {
                     setShowConfirm(null);
                     setConfirmReason('');
@@ -367,7 +378,7 @@ export function TradingControls() {
                   size="sm"
                 >
                   Cancel
-                </Button>
+                </ConfigButton>
               </div>
             </div>
           </div>
@@ -411,15 +422,15 @@ export function TradingControls() {
                 />
               </div>
               <div className="flex gap-2">
-                <Button
+                <ConfigButton
                   onClick={handleSetTarget}
                   variant="primary"
                   disabled={isExecuting || !targetValue}
                   size="sm"
                 >
                   {isExecuting ? 'Setting...' : 'Set Target'}
-                </Button>
-                <Button
+                </ConfigButton>
+                <ConfigButton
                   onClick={() => {
                     setShowTargetForm(false);
                     setTargetValue('');
@@ -430,7 +441,7 @@ export function TradingControls() {
                   size="sm"
                 >
                   Cancel
-                </Button>
+                </ConfigButton>
               </div>
             </div>
           </div>

@@ -4,9 +4,7 @@
  */
 
 import { useState, useEffect } from 'react';
-import { Loading } from '@/components/common/Loading';
-import { Button } from '@/components/common/Button';
-import { Badge } from '@/components/common/Badge';
+import { ConfigButton, ConfigBadge, ConfigLoading } from './ConfigUI';
 
 export function CodeViewer() {
   const [code, setCode] = useState<string>('');
@@ -34,8 +32,8 @@ export function CodeViewer() {
         throw new Error(result.error || 'Failed to load configuration code');
       }
 
-      setCode(result.data.code);
-      setPath(result.data.path);
+      setCode(result.data?.code ?? '');
+      setPath(result.data?.path ?? '');
       console.info('[CodeViewer] Configuration code loaded successfully');
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : 'Failed to load configuration code';
@@ -59,17 +57,17 @@ export function CodeViewer() {
   };
 
   if (isLoading) {
-    return <Loading />;
+    return <ConfigLoading text="Loading configuration code..." />;
   }
 
   if (error) {
     return (
-      <div className="text-red-600 text-sm">
-        <p className="font-semibold mb-2">Error Loading Code</p>
+      <div className="p-4 bg-red-500/10 border border-red-500/30 rounded-lg text-red-400 text-sm shadow-[0_0_20px_rgba(239,68,68,0.2)]">
+        <p className="font-bold mb-2 text-red-300">Error Loading Code</p>
         <p>{error}</p>
-        <Button onClick={fetchCode} variant="secondary" className="mt-4" size="sm">
+        <ConfigButton onClick={fetchCode} variant="secondary" className="mt-4" size="sm">
           Retry
-        </Button>
+        </ConfigButton>
       </div>
     );
   }
@@ -79,23 +77,23 @@ export function CodeViewer() {
       {/* Header */}
       <div className="flex items-center justify-between">
         <div>
-          <h3 className="text-lg font-semibold text-gray-900">Raw Configuration</h3>
-          <p className="text-sm text-gray-500 mt-1 font-mono">{path}</p>
+          <h3 className="text-lg font-bold text-blue-400">Raw Configuration</h3>
+          <p className="text-sm text-gray-400 mt-1 font-mono">{path || '—'}</p>
         </div>
         <div className="flex items-center space-x-2">
-          {copied && <Badge variant="success">Copied!</Badge>}
-          <Button onClick={handleCopy} variant="secondary" size="sm">
+          {copied && <ConfigBadge variant="success">Copied!</ConfigBadge>}
+          <ConfigButton onClick={handleCopy} variant="secondary" size="sm">
             {copied ? 'Copied' : 'Copy to Clipboard'}
-          </Button>
-          <Button onClick={fetchCode} variant="secondary" size="sm">
+          </ConfigButton>
+          <ConfigButton onClick={fetchCode} variant="secondary" size="sm">
             Refresh
-          </Button>
+          </ConfigButton>
         </div>
       </div>
 
       {/* Info banner */}
-      <div className="p-4 bg-blue-50 border border-blue-200 rounded-lg text-blue-800 text-sm">
-        <p className="font-semibold mb-1">Read-Only View</p>
+      <div className="p-4 bg-blue-500/10 border border-blue-500/30 rounded-lg text-blue-300 text-sm shadow-[0_0_20px_rgba(59,130,246,0.15)]">
+        <p className="font-bold mb-1 text-blue-400">Read-Only View</p>
         <p>
           This is the actual JSON configuration file. Use the form tabs above to edit
           specific sections safely, or edit this file directly in your code editor.
@@ -104,21 +102,21 @@ export function CodeViewer() {
 
       {/* Code display */}
       <div className="relative">
-        <pre className="bg-gray-900 text-gray-100 p-4 rounded-lg overflow-x-auto text-sm font-mono leading-relaxed">
+        <pre className="bg-gray-950/80 border border-blue-500/20 text-gray-100 p-4 rounded-xl overflow-x-auto text-sm font-mono leading-relaxed">
           <code>{code}</code>
         </pre>
 
         {/* Line count badge */}
         <div className="absolute top-2 right-2">
-          <Badge variant="default">
+          <ConfigBadge variant="info">
             {code.split('\n').length} lines
-          </Badge>
+          </ConfigBadge>
         </div>
       </div>
 
       {/* Warning banner */}
-      <div className="p-4 bg-yellow-50 border border-yellow-200 rounded-lg text-yellow-800 text-sm">
-        <p className="font-semibold mb-1">Important:</p>
+      <div className="p-4 bg-amber-500/10 border border-amber-500/30 rounded-lg text-amber-300 text-sm shadow-[0_0_15px_rgba(245,158,11,0.1)]">
+        <p className="font-bold mb-1 text-amber-400">Important:</p>
         <p>
           Changes made through the form editor will overwrite this file. Always backup
           your configuration before making significant changes. Backups are automatically
