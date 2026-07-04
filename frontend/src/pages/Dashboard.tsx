@@ -35,26 +35,23 @@ export function Dashboard() {
               <PerformanceMetrics />
             </div>
 
-            {/* Chart and Data Grid */}
-            <div className="flex-1 grid grid-cols-5 gap-2 min-h-0 min-w-0 overflow-hidden">
-              {/* Left: Charts and Transactions - Takes 3 columns */}
-              <div className="col-span-3 flex flex-col gap-2 min-h-0 min-w-0 overflow-hidden">
-                {/* REAL Price Chart - Larger (increased by 1/4) */}
-                <div className="h-72 flex-none rounded-xl border-2 border-blue-500/30 bg-gradient-to-br from-gray-900/60 via-blue-950/20 to-gray-900/60 backdrop-blur-xl overflow-hidden shadow-[0_0_30px_rgba(59,130,246,0.3)] relative">
-                  {/* Inner glow effect */}
-                  <div className="absolute inset-0 bg-gradient-to-br from-blue-500/5 via-transparent to-purple-500/5 pointer-events-none" />
-                  <PriceChart />
-                </div>
-
-                {/* Transactions Table - Takes remaining space to bottom */}
-                <div className="flex-1 min-h-0 min-w-0 overflow-hidden">
-                  <TransactionsTable />
-                </div>
+            {/* Chart over side-by-side data panels */}
+            <div className="flex-1 flex flex-col gap-2 min-h-0 min-w-0 overflow-hidden">
+              {/* Price chart — full width */}
+              <div className="h-72 flex-none rounded-xl border-2 border-blue-500/30 bg-gradient-to-br from-gray-900/60 via-blue-950/20 to-gray-900/60 backdrop-blur-xl overflow-hidden shadow-[0_0_30px_rgba(59,130,246,0.3)] relative">
+                {/* Inner glow effect */}
+                <div className="absolute inset-0 bg-gradient-to-br from-blue-500/5 via-transparent to-purple-500/5 pointer-events-none" />
+                <PriceChart />
               </div>
 
-              {/* Right Column - Open Lots - Takes 2 columns, full height */}
-              <div className="col-span-2 min-h-0 min-w-0 overflow-hidden">
-                <OpenLotsTable />
+              {/* Transactions and Open Lots — equal-height row */}
+              <div className="flex-1 grid grid-cols-5 gap-2 min-h-0 min-w-0 overflow-hidden">
+                <div className="col-span-3 min-h-0 min-w-0 overflow-hidden">
+                  <TransactionsTable />
+                </div>
+                <div className="col-span-2 min-h-0 min-w-0 overflow-hidden">
+                  <OpenLotsTable />
+                </div>
               </div>
             </div>
           </div>
