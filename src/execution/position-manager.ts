@@ -11,6 +11,14 @@ const logger = getLogger('position-manager');
 /** Sell remainder above this (SOL) is an oversold position, not float noise. */
 const OVERSOLD_DUST_SOL = 0.001;
 
+/**
+ * Lots with less than this quantity remaining are dust: residue of a
+ * value-capped sell against an appreciated lot. Dust must not anchor the
+ * entry-spacing gate, count toward max_open_lots, or trigger stop-loss
+ * sells — but it stays sellable so profitable exits sweep it up.
+ */
+export const DUST_LOT_SOL = 0.01;
+
 export interface Lot {
   id: number;
   opened_fill_id: number;
@@ -416,6 +424,7 @@ export class PositionManager {
           SELECT l.* FROM lots l
           INNER JOIN fills f ON l.opened_fill_id = f.id
           WHERE l.status IN ('OPEN', 'PARTIAL')
+            AND l.qty_remaining >= ${DUST_LOT_SOL}
             AND f.simulated = ?
             AND ? <= l.avg_cost_per_base * (1 - ? / 100.0)
           ORDER BY l.avg_cost_per_base DESC
@@ -442,6 +451,7 @@ export class PositionManager {
           FROM lots l
           INNER JOIN fills f ON l.opened_fill_id = f.id
           WHERE l.status IN ('OPEN', 'PARTIAL')
+            AND l.qty_remaining >= ${DUST_LOT_SOL}
             AND f.simulated = ?
         `)
         .get(this.simulationMode ? 1 : 0) as { min_cost: number | null };
@@ -449,6 +459,32 @@ export class PositionManager {
       return row.min_cost;
     } catch (error) {
       logger.error({ error }, 'Failed to get cheapest open lot cost');
+      throw error;
+    }
+  }
+
+  /**
+   * Open/partial lots above the dust threshold — the count that entry
+   * gating (max_open_lots) should see.
+   */
+  getTradableLotCount(): number {
+    const db = getDatabase();
+
+    try {
+      const row = db
+        .prepare(`
+          SELECT COUNT(*) AS n
+          FROM lots l
+          INNER JOIN fills f ON l.opened_fill_id = f.id
+          WHERE l.status IN ('OPEN', 'PARTIAL')
+            AND l.qty_remaining >= ${DUST_LOT_SOL}
+            AND f.simulated = ?
+        `)
+        .get(this.simulationMode ? 1 : 0) as { n: number };
+
+      return row.n;
+    } catch (error) {
+      logger.error({ error }, 'Failed to count tradable lots');
       throw error;
     }
   }

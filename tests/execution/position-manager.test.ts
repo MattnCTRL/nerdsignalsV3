@@ -259,3 +259,32 @@ describe('PositionManager.reduceLots lot selection', () => {
     expect(events.n).toBe(1);
   });
 });
+
+describe('dust lot handling', () => {
+  it('dust lots do not anchor entry gates or trigger stop-loss, but stay sellable', () => {
+    const pm = new PositionManager(true);
+    seedLot({ qty: 0.0015, cost: 82.06 }); // dust remainder from a capped sell
+    seedLot({ qty: 1.2, cost: 83.0 });     // real lot
+
+    // Entry gates ignore dust: cheapest cost comes from the real lot,
+    // and the tradable count excludes the dust lot entirely.
+    expect(pm.getCheapestOpenLotCost()).toBeCloseTo(83.0, 6);
+    expect(pm.getTradableLotCount()).toBe(1);
+
+    // Stop-loss ignores dust even when it is deeply underwater
+    const stopLots = pm.getStopLossLots(80.0, 2.0);
+    expect(stopLots.map((l) => l.avg_cost_per_base)).toEqual([83.0]);
+
+    // Profitable exits still sweep dust along
+    const sellable = pm.getSellableLots(83.5, 0.15, 0.05);
+    expect(sellable.some((l) => l.qty_remaining < 0.01)).toBe(true);
+  });
+
+  it('a book holding only dust reports flat to the entry gates', () => {
+    const pm = new PositionManager(true);
+    seedLot({ qty: 0.002, cost: 82.0 });
+
+    expect(pm.getCheapestOpenLotCost()).toBeNull();
+    expect(pm.getTradableLotCount()).toBe(0);
+  });
+});

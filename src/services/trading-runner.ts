@@ -28,7 +28,7 @@ import { estimateRoundTripCostPct } from '../algorithm/edge-gate.js';
 import { JupiterClient } from '../execution/jupiter-client.js';
 import { SolanaClient } from '../execution/solana-client.js';
 import { JITOClient } from '../execution/jito-client.js';
-import { PositionManager, type LotSelection } from '../execution/position-manager.js';
+import { PositionManager, DUST_LOT_SOL, type LotSelection } from '../execution/position-manager.js';
 import { Trader } from '../execution/trader.js';
 import { type AlgorithmOutput } from '../types/algorithm.js';
 import { resolve } from 'path';
@@ -681,7 +681,7 @@ class TradingRunnerService {
       // and spaced). SELL: profit gate, applied during sizing below.
       if (
         order.side === 'BUY' &&
-        !this.checkEntryGates(marketState.price, positionSummary.openLots)
+        !this.checkEntryGates(marketState.price, this.positionManager.getTradableLotCount())
       ) {
         this.syncHonestPosition(marketState.price);
         updateServiceHealth('trading_runner', 'healthy');
@@ -706,6 +706,7 @@ class TradingRunnerService {
       // ── 11. Execute AT MOST ONE order (notional clamped to [min, max]) ────
       let notionalUsdc = Math.min(order.notional_usdc, this.config.execution.max_trade_usdc);
       let lotSelection: LotSelection | undefined;
+      let dustOvershootUsdc: number | undefined;
 
       if (order.side === 'SELL') {
         // A SELL can never exceed the held position (going short is not
@@ -745,7 +746,19 @@ class TradingRunnerService {
         }
 
         const sellableQty = sellableLots.reduce((sum, lot) => sum + lot.qty_remaining, 0);
-        notionalUsdc = Math.min(notionalUsdc, sellableQty * marketState.price);
+        const sellableValue = sellableQty * marketState.price;
+        notionalUsdc = Math.min(notionalUsdc, sellableValue);
+
+        // A lot bought at max_trade_usdc is worth slightly MORE than
+        // max_trade_usdc when it becomes sellable, so a capped sell would
+        // strand a dust remainder that lingers in the book. Extend the
+        // order to consume the inventory fully when the leftover would be
+        // dust; the trader bounds this overshoot.
+        const remainderValue = sellableValue - notionalUsdc;
+        if (remainderValue > 0 && remainderValue <= DUST_LOT_SOL * marketState.price) {
+          dustOvershootUsdc = remainderValue;
+          notionalUsdc = sellableValue;
+        }
         lotSelection = { mode: 'sellable-highest-cost-first', minExitProfitPct, feeAllowancePct };
       }
 
@@ -768,6 +781,7 @@ class TradingRunnerService {
         side: order.side,
         notionalUsdc,
         lotSelection,
+        dustOvershootUsdc,
       });
 
       this.recordTradeOutcome(tradeResult.success);

@@ -42,11 +42,12 @@ export function PriceChart() {
     );
   }
 
-  // Calculate dynamic domain
+  // Calculate dynamic domain: hug the observed range so small moves stay
+  // visible, with proportional headroom and a floor for flat stretches.
   const prices = chartData.map((d: any) => d.price);
   const minPrice = Math.min(...prices);
   const maxPrice = Math.max(...prices);
-  const padding = 5;
+  const padding = Math.max((maxPrice - minPrice) * 0.15, 0.05);
 
   return (
     <div className="h-full w-full relative">

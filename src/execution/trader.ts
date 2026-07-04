@@ -33,6 +33,9 @@ export interface TradeRequest {
   bypassMinSize?: boolean;
   /** SELL only: which lots the fill consumes (default cheapest-first). */
   lotSelection?: LotSelection;
+  /** Bounded allowance above max_trade_usdc so a sell can consume a lot
+   *  fully instead of stranding a dust remainder. Clamped by the trader. */
+  dustOvershootUsdc?: number;
 }
 
 export interface TradeResult {
@@ -117,9 +120,15 @@ export class Trader {
         );
       }
 
-      if (request.notionalUsdc > this.config.max_trade_usdc) {
+      // Dust overshoot lets a SELL fully consume a lot worth marginally more
+      // than max_trade_usdc; hard-capped so it can never widen a real trade.
+      const MAX_DUST_OVERSHOOT_USDC = 2;
+      const maxAllowedNotional =
+        this.config.max_trade_usdc +
+        Math.min(Math.max(request.dustOvershootUsdc ?? 0, 0), MAX_DUST_OVERSHOOT_USDC);
+      if (request.notionalUsdc > maxAllowedNotional) {
         throw new Error(
-          `Trade size ${request.notionalUsdc} exceeds maximum ${this.config.max_trade_usdc}`
+          `Trade size ${request.notionalUsdc} exceeds maximum ${maxAllowedNotional}`
         );
       }
 
