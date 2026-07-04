@@ -1,0 +1,452 @@
+/**
+ * Position Manager
+ * Manages lot-based position tracking and P&L calculation
+ */
+
+import { getDatabase } from '../lib/database.js';
+import { getLogger } from '../lib/logger.js';
+
+const logger = getLogger('position-manager');
+
+/** Sell remainder above this (SOL) is an oversold position, not float noise. */
+const OVERSOLD_DUST_SOL = 0.001;
+
+export interface Lot {
+  id: number;
+  opened_fill_id: number;
+  opened_at: number;
+  cost_basis: number;
+  qty_original: number;
+  qty_remaining: number;
+  avg_cost_per_base: number;
+  status: 'OPEN' | 'CLOSED' | 'PARTIAL';
+  closed_at: number | null;
+}
+
+export interface Fill {
+  id: number;
+  signature: string;
+  timestamp: number;
+  side: 'BUY' | 'SELL';
+  base_qty: number;
+  quote_qty: number;
+  price: number;
+  slot: number | null;
+  fee: number;
+}
+
+export interface PositionSummary {
+  totalQty: number;
+  totalCost: number;
+  avgCost: number;
+  openLots: number;
+  currentPrice: number;
+  unrealizedPnL: number;
+  unrealizedPnLPct: number;
+}
+
+export interface Realization {
+  id: number;
+  sell_fill_id: number;
+  lot_id: number;
+  qty_sold: number;
+  proceeds_quote: number;
+  cost_quote: number;
+  realized_pnl: number;
+  realized_pnl_pct: number;
+  hold_duration_seconds: number;
+}
+
+export class PositionManager {
+  private simulationMode: boolean = false;
+
+  constructor(simulationMode?: boolean) {
+    this.simulationMode = simulationMode || false;
+    logger.info({ simulationMode: this.simulationMode }, 'PositionManager initialized');
+  }
+
+  /**
+   * Create a new lot from a BUY fill
+   */
+  createLot(fillId: number): void {
+    const db = getDatabase();
+
+    try {
+      // Get fill details
+      const fill = db
+        .prepare('SELECT * FROM fills WHERE id = ?')
+        .get(fillId) as Fill | undefined;
+
+      if (!fill) {
+        throw new Error(`Fill ${fillId} not found`);
+      }
+
+      if (fill.side !== 'BUY') {
+        throw new Error(`Fill ${fillId} is not a BUY`);
+      }
+
+      // Create lot
+      const stmt = db.prepare(`
+        INSERT INTO lots (
+          opened_fill_id,
+          opened_at,
+          cost_basis,
+          qty_original,
+          qty_remaining,
+          avg_cost_per_base,
+          status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      `);
+
+      const avgCost = fill.quote_qty / fill.base_qty;
+
+      stmt.run(
+        fillId,
+        fill.timestamp,
+        fill.quote_qty,
+        fill.base_qty,
+        fill.base_qty, // Initially remaining = original
+        avgCost,
+        'OPEN'
+      );
+
+      logger.debug(
+        {
+          fillId,
+          qty: fill.base_qty,
+          cost: fill.quote_qty,
+          avgCost: avgCost.toFixed(2),
+        },
+        'Lot created'
+      );
+    } catch (error) {
+      logger.error({ error, fillId }, 'Failed to create lot');
+      throw error;
+    }
+  }
+
+  /**
+   * Reduce lots on SELL (best-gain-first algorithm)
+   */
+  reduceLots(fillId: number, _currentPrice: number): Realization[] {
+    const db = getDatabase();
+    const realizations: Realization[] = [];
+
+    try {
+      // Get fill details
+      const fill = db
+        .prepare('SELECT * FROM fills WHERE id = ?')
+        .get(fillId) as Fill | undefined;
+
+      if (!fill) {
+        throw new Error(`Fill ${fillId} not found`);
+      }
+
+      if (fill.side !== 'SELL') {
+        throw new Error(`Fill ${fillId} is not a SELL`);
+      }
+
+      let remainingToSell = fill.base_qty;
+
+      // Get open lots ordered by best gain first (lowest cost)
+      // Filter by simulation mode to ensure we only close lots from the same mode
+      const openLots = db
+        .prepare(`
+          SELECT l.* FROM lots l
+          INNER JOIN fills f ON l.opened_fill_id = f.id
+          WHERE l.status IN ('OPEN', 'PARTIAL')
+            AND f.simulated = ?
+          ORDER BY l.avg_cost_per_base ASC
+        `)
+        .all(this.simulationMode ? 1 : 0) as Lot[];
+
+      for (const lot of openLots) {
+        if (remainingToSell <= 0) break;
+
+        const qtyToSell = Math.min(remainingToSell, lot.qty_remaining);
+        const costBasis = (lot.cost_basis * qtyToSell) / lot.qty_original;
+        const proceeds = qtyToSell * fill.price;
+        const pnl = proceeds - costBasis;
+        const pnlPct = (pnl / costBasis) * 100;
+        const holdDuration = Math.floor((fill.timestamp - lot.opened_at) / 1000);
+
+        // Create realization record
+        const realizationStmt = db.prepare(`
+          INSERT INTO realizations (
+            sell_fill_id,
+            lot_id,
+            qty_sold,
+            proceeds_quote,
+            cost_quote,
+            realized_pnl,
+            realized_pnl_pct,
+            hold_duration_seconds
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+
+        const result = realizationStmt.run(
+          fillId,
+          lot.id,
+          qtyToSell,
+          proceeds,
+          costBasis,
+          pnl,
+          pnlPct,
+          holdDuration
+        );
+
+        realizations.push({
+          id: result.lastInsertRowid as number,
+          sell_fill_id: fillId,
+          lot_id: lot.id,
+          qty_sold: qtyToSell,
+          proceeds_quote: proceeds,
+          cost_quote: costBasis,
+          realized_pnl: pnl,
+          realized_pnl_pct: pnlPct,
+          hold_duration_seconds: holdDuration,
+        });
+
+        // Update lot
+        const newQtyRemaining = lot.qty_remaining - qtyToSell;
+        const newStatus = newQtyRemaining === 0 ? 'CLOSED' : 'PARTIAL';
+        const closedAt = newStatus === 'CLOSED' ? fill.timestamp : null;
+
+        const updateLotStmt = db.prepare(`
+          UPDATE lots
+          SET qty_remaining = ?,
+              status = ?,
+              closed_at = ?
+          WHERE id = ?
+        `);
+
+        updateLotStmt.run(newQtyRemaining, newStatus, closedAt, lot.id);
+
+        remainingToSell -= qtyToSell;
+
+        logger.debug(
+          {
+            lotId: lot.id,
+            qtyToSell,
+            pnl: pnl.toFixed(2),
+            pnlPct: pnlPct.toFixed(2),
+          },
+          'Lot reduced'
+        );
+      }
+
+      if (remainingToSell > OVERSOLD_DUST_SOL) {
+        // The fill already landed on chain, so throwing here cannot undo it —
+        // record the oversell loudly instead. The runner clamps sell sizing
+        // to open inventory upstream; reaching this means that gate failed.
+        logger.error(
+          { fillId, remainingToSell, simulated: this.simulationMode },
+          'OVERSOLD POSITION: sell quantity exceeds open lot inventory'
+        );
+        db.prepare(
+          `INSERT INTO events (timestamp, event_type, severity, message, data, service)
+           VALUES (?, 'OVERSOLD_POSITION', 'ERROR', ?, ?, 'position-manager')`
+        ).run(
+          Date.now(),
+          `SELL fill ${fillId} exceeds open lot inventory by ${remainingToSell.toFixed(9)} SOL`,
+          JSON.stringify({
+            fillId,
+            unmatchedQty: remainingToSell,
+            sellQty: fill.base_qty,
+            simulated: this.simulationMode,
+          })
+        );
+      }
+
+      return realizations;
+    } catch (error) {
+      logger.error({ error, fillId }, 'Failed to reduce lots');
+      throw error;
+    }
+  }
+
+  /**
+   * Get current position summary
+   */
+  getPositionSummary(currentPrice: number): PositionSummary {
+    const db = getDatabase();
+
+    try {
+      const result = db
+        .prepare(`
+          SELECT
+            COUNT(*) AS open_lots,
+            SUM(l.qty_remaining) AS total_qty,
+            SUM(l.cost_basis * (l.qty_remaining / l.qty_original)) AS total_cost
+          FROM lots l
+          INNER JOIN fills f ON l.opened_fill_id = f.id
+          WHERE l.status IN ('OPEN', 'PARTIAL')
+            AND f.simulated = ?
+        `)
+        .get(this.simulationMode ? 1 : 0) as {
+        open_lots: number;
+        total_qty: number | null;
+        total_cost: number | null;
+      };
+
+      const totalQty = result.total_qty || 0;
+      const totalCost = result.total_cost || 0;
+      const avgCost = totalQty > 0 ? totalCost / totalQty : 0;
+      const currentValue = totalQty * currentPrice;
+      const unrealizedPnL = currentValue - totalCost;
+      const unrealizedPnLPct = totalCost > 0 ? (unrealizedPnL / totalCost) * 100 : 0;
+
+      return {
+        totalQty,
+        totalCost,
+        avgCost,
+        openLots: result.open_lots,
+        currentPrice,
+        unrealizedPnL,
+        unrealizedPnLPct,
+      };
+    } catch (error) {
+      logger.error({ error }, 'Failed to get position summary');
+      throw error;
+    }
+  }
+
+  /**
+   * Get all open lots
+   */
+  getOpenLots(): Lot[] {
+    const db = getDatabase();
+
+    try {
+      const lots = db
+        .prepare(`
+          SELECT l.* FROM lots l
+          INNER JOIN fills f ON l.opened_fill_id = f.id
+          WHERE l.status IN ('OPEN', 'PARTIAL')
+            AND f.simulated = ?
+          ORDER BY l.opened_at ASC
+        `)
+        .all(this.simulationMode ? 1 : 0) as Lot[];
+
+      return lots;
+    } catch (error) {
+      logger.error({ error }, 'Failed to get open lots');
+      throw error;
+    }
+  }
+
+  /**
+   * Get recent realizations
+   */
+  getRecentRealizations(limit: number = 100): Realization[] {
+    const db = getDatabase();
+
+    try {
+      const realizations = db
+        .prepare(`
+          SELECT * FROM realizations
+          ORDER BY created_at DESC
+          LIMIT ?
+        `)
+        .all(limit) as Realization[];
+
+      return realizations;
+    } catch (error) {
+      logger.error({ error }, 'Failed to get recent realizations');
+      throw error;
+    }
+  }
+
+  /**
+   * Get total realized P&L
+   */
+  getTotalRealizedPnL(): { totalPnL: number; numTrades: number } {
+    const db = getDatabase();
+
+    try {
+      const result = db
+        .prepare(`
+          SELECT
+            SUM(realized_pnl) AS total_pnl,
+            COUNT(*) AS num_trades
+          FROM realizations
+        `)
+        .get() as { total_pnl: number | null; num_trades: number };
+
+      return {
+        totalPnL: result.total_pnl || 0,
+        numTrades: result.num_trades,
+      };
+    } catch (error) {
+      logger.error({ error }, 'Failed to get total realized P&L');
+      throw error;
+    }
+  }
+
+  /**
+   * Get performance metrics
+   */
+  getPerformanceMetrics(): {
+    totalTrades: number;
+    winningTrades: number;
+    losingTrades: number;
+    winRate: number;
+    totalPnL: number;
+    avgPnL: number;
+    avgWin: number;
+    avgLoss: number;
+    profitFactor: number;
+  } {
+    const db = getDatabase();
+
+    try {
+      const result = db
+        .prepare(`
+          SELECT
+            COUNT(*) AS total_trades,
+            SUM(CASE WHEN realized_pnl > 0 THEN 1 ELSE 0 END) AS winning_trades,
+            SUM(CASE WHEN realized_pnl < 0 THEN 1 ELSE 0 END) AS losing_trades,
+            SUM(realized_pnl) AS total_pnl,
+            AVG(realized_pnl) AS avg_pnl,
+            AVG(CASE WHEN realized_pnl > 0 THEN realized_pnl END) AS avg_win,
+            AVG(CASE WHEN realized_pnl < 0 THEN realized_pnl END) AS avg_loss
+          FROM realizations
+        `)
+        .get() as {
+        total_trades: number;
+        winning_trades: number;
+        losing_trades: number;
+        total_pnl: number | null;
+        avg_pnl: number | null;
+        avg_win: number | null;
+        avg_loss: number | null;
+      };
+
+      const totalTrades = result.total_trades || 0;
+      const winningTrades = result.winning_trades || 0;
+      const losingTrades = result.losing_trades || 0;
+      const totalPnL = result.total_pnl || 0;
+      const avgPnL = result.avg_pnl || 0;
+      const avgWin = result.avg_win || 0;
+      const avgLoss = result.avg_loss || 0;
+
+      const winRate = totalTrades > 0 ? winningTrades / totalTrades : 0;
+      const profitFactor = avgLoss !== 0 ? Math.abs(avgWin / avgLoss) : 0;
+
+      return {
+        totalTrades,
+        winningTrades,
+        losingTrades,
+        winRate,
+        totalPnL,
+        avgPnL,
+        avgWin,
+        avgLoss,
+        profitFactor,
+      };
+    } catch (error) {
+      logger.error({ error }, 'Failed to get performance metrics');
+      throw error;
+    }
+  }
+}

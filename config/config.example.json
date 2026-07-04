@@ -1,0 +1,228 @@
+{
+  "version": "3.0.0",
+  "environment": "development",
+  "algorithm": {
+    "signal_weights": {
+      "w_mr": 2,
+      "w_rsi": 0.5,
+      "w_mom": 0.3,
+      "w_q": 1
+    },
+    "transformation": {
+      "k": 2,
+      "epsilon": 0.0001,
+      "a_rsi": 3,
+      "a_s": 50,
+      "inventory_scale": 10
+    },
+    "intensity": {
+      "beta": 10,
+      "theta": 0.1
+    },
+    "cascading": {
+      "lambda_min": 0,
+      "lambda_max": 5,
+      "p": 2,
+      "F_max": 200,
+      "gamma": 2,
+      "e0": 1
+    },
+    "edge_gate": {
+      "enabled": true,
+      "min_edge_multiple": 1.5,
+      "base_cost_bps": 10
+    }
+  },
+  "strategy": {
+    "ema": {
+      "window_seconds": 1200,
+      "alpha_override": null
+    },
+    "volatility": {
+      "window_seconds": 3600,
+      "min_samples": 30
+    },
+    "rsi": {
+      "period": 14,
+      "enabled": true
+    },
+    "momentum": {
+      "window_seconds": 600,
+      "enabled": true
+    }
+  },
+  "execution": {
+    "loop_interval_seconds": 20,
+    "min_trade_usdc": 20,
+    "max_trade_usdc": 100,
+    "max_slippage_bps": 50,
+    "priority_fee_lamports": 10000,
+    "confirmation": {
+      "commitment": "confirmed",
+      "timeout_seconds": 60,
+      "max_retries": 3
+    },
+    "cooldown_seconds": 60,
+    "max_orders_per_loop": 1,
+    "max_trades_per_hour": 12
+  },
+  "risk": {
+    "max_position_sol": 20,
+    "max_exposure_usdc": 2000,
+    "emergency_stop_loss_pct": 5,
+    "max_open_lots": 10,
+    "circuit_breakers": {
+      "max_loss_per_hour_usdc": 500,
+      "max_loss_per_day_usdc": 2000,
+      "min_balance_usdc": 100,
+      "min_balance_sol": 0.1
+    },
+    "reconciliation": {
+      "enabled": true,
+      "interval_loops": 5,
+      "tolerance_sol": 0.02,
+      "halt_on_divergence": true
+    }
+  },
+  "rpc": {
+    "primary_endpoint": "https://mainnet.helius-rpc.com/?api-key=YOUR_HELIUS_API_KEY",
+    "fallback_endpoints": [
+      "https://api.mainnet-beta.solana.com"
+    ],
+    "commitment": "confirmed",
+    "timeout_ms": 30000,
+    "max_retries": 3,
+    "rate_limits": {
+      "requests_per_second": 50,
+      "burst_size": 10,
+      "tx_requests_per_second": 0.2
+    }
+  },
+  "jupiter": {
+    "api_url": "https://lite-api.jup.ag/swap/v1",
+    "timeout_ms": 15000,
+    "max_retries": 2,
+    "quote": {
+      "slippage_bps": 50,
+      "only_direct_routes": false,
+      "max_accounts": null
+    }
+  },
+  "jito": {
+    "enabled": false,
+    "endpoint": "auto",
+    "tip_lamports_min": 100000,
+    "tip_lamports_max": 500000,
+    "dynamic_tip": {
+      "enabled": true,
+      "base_pct": 0.001,
+      "congestion_multiplier": 2
+    },
+    "timeout_ms": 15000,
+    "max_retries": 5,
+    "enable_endpoint_rotation": true,
+    "rate_limits": {
+      "bundles_per_minute": 10,
+      "burst_size": 3
+    },
+    "fallback_to_rpc": true
+  },
+  "wallet": {
+    "keypair_path": "./secrets/wallet.json",
+    "public_key": null
+  },
+  "database": {
+    "path": "./data/trades.db",
+    "wal_mode": true,
+    "busy_timeout_ms": 5000,
+    "connection_pool": {
+      "min": 2,
+      "max": 10
+    },
+    "retention": {
+      "quotes_days": 30,
+      "events_days": 90,
+      "metrics_days": 7
+    }
+  },
+  "logging": {
+    "level": "info",
+    "pretty_print": true,
+    "log_file": {
+      "enabled": true,
+      "path": "./data/logs",
+      "max_size_mb": 100,
+      "max_files": 10
+    },
+    "services": {
+      "price_ingestor": "info",
+      "ema_calculator": "info",
+      "volatility_tracker": "info",
+      "trading_runner": "info",
+      "api_server": "info"
+    }
+  },
+  "monitoring": {
+    "metrics_enabled": true,
+    "metrics_interval_seconds": 60,
+    "health_check": {
+      "enabled": true,
+      "interval_seconds": 30
+    }
+  },
+  "api": {
+    "host": "0.0.0.0",
+    "port": 3000,
+    "cors_enabled": true,
+    "cors_origins": [
+      "http://localhost:5173"
+    ],
+    "rate_limiting": {
+      "enabled": true,
+      "window_ms": 60000,
+      "max_requests": 100
+    },
+    "websocket": {
+      "enabled": true,
+      "ping_interval_ms": 30000
+    }
+  },
+  "services": {
+    "price_ingestor": {
+      "enabled": true,
+      "interval_seconds": 60,
+      "quote_amount_sol": 1
+    },
+    "ema_calculator": {
+      "enabled": true,
+      "interval_seconds": 30
+    },
+    "volatility_tracker": {
+      "enabled": true,
+      "interval_seconds": 60
+    },
+    "trading_runner": {
+      "enabled": true,
+      "auto_start": false
+    }
+  },
+  "simulation": {
+    "enabled": true,
+    "initial_sol_balance": 10.0,
+    "initial_usdc_balance": 10000.0,
+    "use_real_slippage": true,
+    "slippage_bps_override": null,
+    "simulate_transaction_failures": false,
+    "failure_rate_pct": 0,
+    "trade_delay_ms": 0
+  },
+  "notifications": {
+    "discord": {
+      "enabled": false,
+      "webhook_url": null,
+      "notify_trades": true,
+      "notify_errors": true,
+      "notify_daily_summary": true
+    }
+  }
+}
