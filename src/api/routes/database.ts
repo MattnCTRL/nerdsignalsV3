@@ -5,7 +5,11 @@
 
 import { Router, type Request, type Response } from 'express';
 import { getDatabase } from '../../lib/database.js';
-import { getTableStatistics } from '../database-monitor.js';
+import {
+  getTableStatistics,
+  getEnhancedTableStatistics,
+  getOperationStatistics,
+} from '../database-monitor.js';
 import { getLogger } from '../../lib/logger.js';
 
 const logger = getLogger('api:database');
@@ -23,6 +27,41 @@ router.get('/tables', async (_req: Request, res: Response): Promise<void> => {
   } catch (error) {
     logger.error({ error }, 'Failed to get table statistics');
     res.status(500).json({ success: false, error: 'Failed to get table statistics' });
+  }
+});
+
+/**
+ * Get enriched database statistics: per-table metadata (name, label,
+ * category), accurate row counts, latest rows, and cumulative operation
+ * counters since server start with a rolling ops-per-minute figure.
+ *
+ * This endpoint is additive — /tables keeps its original flat shape for
+ * older clients.
+ */
+router.get('/stats', async (_req: Request, res: Response): Promise<void> => {
+  try {
+    const tables = getEnhancedTableStatistics(2);
+    const operations = getOperationStatistics();
+    const totalRows = tables.reduce((sum, table) => sum + table.rowCount, 0);
+
+    res.json({
+      success: true,
+      data: {
+        generatedAt: Date.now(),
+        startedAt: operations.startedAt,
+        totals: {
+          tables: tables.length,
+          rows: totalRows,
+          operationsSinceStart: operations.totalOperations,
+          opsPerMinute: operations.opsPerMinute,
+        },
+        operations: operations.byTable,
+        tables,
+      },
+    });
+  } catch (error) {
+    logger.error({ error }, 'Failed to get database stats');
+    res.status(500).json({ success: false, error: 'Failed to get database stats' });
   }
 });
 

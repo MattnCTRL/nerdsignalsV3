@@ -1,208 +1,187 @@
-import React, { useState, useEffect } from 'react';
-import { Card } from '../common/Card';
+/**
+ * TableContainer — one database table card on the Database Monitor page.
+ * V3 dark styling: navy glass surfaces, monospace numerics, live activity
+ * pulse driven by the parent's WebSocket / row-count change detection.
+ */
+
+import React from 'react';
+import { formatCellValue, formatEpoch } from './format';
+
+export type TableCategory = 'market' | 'trading' | 'algorithm' | 'system';
+
+const CATEGORY_STYLES: Record<TableCategory, { badge: string; label: string }> = {
+  market: {
+    badge: 'bg-cyan-500/10 text-cyan-400 border-cyan-500/30',
+    label: 'Market',
+  },
+  trading: {
+    badge: 'bg-green-500/10 text-green-400 border-green-500/30',
+    label: 'Trading',
+  },
+  algorithm: {
+    badge: 'bg-purple-500/10 text-purple-400 border-purple-500/30',
+    label: 'Algorithm',
+  },
+  system: {
+    badge: 'bg-amber-500/10 text-amber-400 border-amber-500/30',
+    label: 'System',
+  },
+};
+
+const OPERATION_STYLES: Record<string, string> = {
+  INSERT: 'bg-green-500/15 text-green-400 border-green-500/30',
+  UPDATE: 'bg-blue-500/15 text-blue-400 border-blue-500/30',
+  DELETE: 'bg-red-500/15 text-red-400 border-red-500/30',
+};
 
 interface TableContainerProps {
-  tableName: string;
+  /** Physical table name, e.g. "ema_history" */
+  name: string;
+  /** Human-readable label, e.g. "EMA History" */
+  label: string;
+  category: TableCategory;
   rowCount: number;
-  recentRows: any[];
-  lastOperation?: {
-    operation: 'INSERT' | 'UPDATE' | 'DELETE';
-    timestamp: number;
-  };
+  /** Latest rows, most recent first; only the first 2 are rendered */
+  latestRows: Record<string, unknown>[];
+  /** True while writes have been observed within the activity window */
+  isWriting: boolean;
+  lastOp: 'INSERT' | 'UPDATE' | 'DELETE' | null;
+  /** Epoch ms of the most recent observed write, if any */
+  lastOpAt: number | null;
+  /** Rows added recently (0 hides the chip) */
+  delta: number;
 }
 
 export const TableContainer: React.FC<TableContainerProps> = ({
-  tableName,
+  name,
+  label,
+  category,
   rowCount,
-  recentRows,
-  lastOperation,
+  latestRows,
+  isWriting,
+  lastOp,
+  lastOpAt,
+  delta,
 }) => {
-  const [isPulsing, setIsPulsing] = useState(false);
-  const [operationHistory, setOperationHistory] = useState<
-    Array<{ operation: string; timestamp: number; id: string }>
-  >([]);
-
-  // Pulse effect when operation occurs
-  useEffect(() => {
-    if (lastOperation) {
-      setIsPulsing(true);
-      const timer = setTimeout(() => setIsPulsing(false), 1000);
-
-      // Add to operation history
-      setOperationHistory((prev) => {
-        const newHistory = [
-          {
-            operation: lastOperation.operation,
-            timestamp: lastOperation.timestamp,
-            id: `${lastOperation.timestamp}-${Math.random()}`,
-          },
-          ...prev.slice(0, 4), // Keep last 5 operations
-        ];
-        return newHistory;
-      });
-
-      return () => clearTimeout(timer);
-    }
-  }, [lastOperation]);
-
-  // Get operation color
-  const getOperationColor = (operation: string) => {
-    switch (operation) {
-      case 'INSERT':
-        return 'bg-green-500/20 text-green-400 border-green-500/30';
-      case 'UPDATE':
-        return 'bg-blue-500/20 text-blue-400 border-blue-500/30';
-      case 'DELETE':
-        return 'bg-red-500/20 text-red-400 border-red-500/30';
-      default:
-        return 'bg-gray-500/20 text-gray-400 border-gray-500/30';
-    }
-  };
-
-  // Get table display name
-  const getTableDisplayName = (name: string) => {
-    return name
-      .split('_')
-      .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
-      .join(' ');
-  };
-
-  // Get table icon based on name
-  const getTableIcon = (name: string) => {
-    if (name.includes('quote')) return '💱';
-    if (name.includes('ema')) return '📊';
-    if (name.includes('volatility')) return '📈';
-    if (name.includes('rsi')) return '📉';
-    if (name.includes('fill')) return '✅';
-    if (name.includes('lot')) return '📦';
-    if (name.includes('realization')) return '💰';
-    if (name.includes('algorithm')) return '🤖';
-    if (name.includes('event')) return '📝';
-    if (name.includes('config')) return '⚙️';
-    if (name.includes('metric')) return '📊';
-    if (name.includes('px_stats')) return '📊';
-    return '📄';
-  };
+  const categoryStyle = CATEGORY_STYLES[category] ?? CATEGORY_STYLES.system;
+  const rows = Array.isArray(latestRows) ? latestRows.slice(0, 2) : [];
 
   return (
-    <div className="animate-fade-in">
-      <Card
-        className={`relative overflow-hidden transition-all duration-300 ${
-          isPulsing ? 'ring-2 ring-purple-500/50 shadow-lg shadow-purple-500/20' : ''
-        }`}
-      >
-        {/* Pulse overlay */}
-        {isPulsing && (
-          <div
-            className="absolute inset-0 bg-gradient-to-br from-purple-500/20 to-blue-500/20 pointer-events-none animate-pulse-fade"
-          />
-        )}
-
-        {/* Header */}
-        <div className="flex items-center justify-between mb-4 pb-3 border-b border-gray-700/50">
-          <div className="flex items-center gap-3">
-            <span className="text-3xl">{getTableIcon(tableName)}</span>
-            <div>
-              <h3 className="text-lg font-semibold text-white">
-                {getTableDisplayName(tableName)}
-              </h3>
-              <p className="text-sm text-gray-400 mt-0.5">
-                {rowCount.toLocaleString()} rows
-              </p>
-            </div>
-          </div>
-
-          {/* Operation indicator */}
-          {lastOperation && (
-            <div
-              className={`px-3 py-1 rounded-full text-xs font-medium border animate-scale-in ${getOperationColor(
-                lastOperation.operation
-              )}`}
+    <div
+      className={`rounded-xl border backdrop-blur-xl bg-gradient-to-br from-gray-900/80 via-blue-950/30 to-gray-900/80 p-4 transition-all duration-500 ${
+        isWriting
+          ? 'border-green-500/40 shadow-[0_0_20px_rgba(34,197,94,0.15)]'
+          : 'border-blue-500/30'
+      }`}
+    >
+      {/* Header: table name + category | row count */}
+      <div className="flex items-start justify-between gap-3 pb-3 border-b border-blue-500/20">
+        <div className="min-w-0">
+          <h3 className="font-mono text-base font-semibold text-gray-100 truncate" title={name}>
+            {name}
+          </h3>
+          <div className="flex items-center gap-2 mt-1">
+            <span className="text-xs text-gray-400 truncate">{label}</span>
+            <span
+              className={`px-1.5 py-0.5 rounded-full text-[10px] font-medium border whitespace-nowrap ${categoryStyle.badge}`}
             >
-              {lastOperation.operation}
-            </div>
+              {categoryStyle.label}
+            </span>
+          </div>
+        </div>
+
+        <div className="text-right flex-none">
+          <div className="flex items-center justify-end gap-2">
+            {delta > 0 && (
+              <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono font-medium bg-green-500/10 text-green-400 border border-green-500/30 animate-scale-in">
+                +{delta.toLocaleString()}
+              </span>
+            )}
+            <span className="font-mono text-xl font-bold text-gray-100 tabular-nums">
+              {(rowCount ?? 0).toLocaleString()}
+            </span>
+          </div>
+          <div className="text-[10px] text-gray-500 uppercase tracking-widest mt-0.5">rows</div>
+        </div>
+      </div>
+
+      {/* Latest entries */}
+      <div className="mt-3 space-y-2">
+        <div className="text-[10px] uppercase tracking-widest text-gray-500">Latest entries</div>
+        {rows.length === 0 ? (
+          <div className="text-center py-4 text-xs text-gray-500 bg-gray-950/40 rounded-lg border border-blue-500/10">
+            No data yet
+          </div>
+        ) : (
+          rows.map((row, index) => {
+            const entries = Object.entries(row ?? {}).slice(0, 6);
+            const rowKey =
+              (row as any)?.id ?? (row as any)?.timestamp ?? (row as any)?.ts_ms ?? index;
+            return (
+              <div
+                key={`${name}-${rowKey}-${index}`}
+                className="bg-gray-950/60 rounded-lg p-2.5 border border-blue-500/15"
+              >
+                <div className="grid grid-cols-2 gap-x-3 gap-y-1.5">
+                  {entries.map(([key, value]) => {
+                    const formatted = formatCellValue(key, value);
+                    return (
+                      <div key={key} className="min-w-0">
+                        <div className="text-[10px] text-gray-500 truncate" title={key}>
+                          {key}
+                        </div>
+                        <div
+                          className="font-mono text-xs text-gray-300 tabular-nums truncate"
+                          title={formatted}
+                        >
+                          {formatted}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })
+        )}
+      </div>
+
+      {/* Activity footer */}
+      <div className="mt-3 pt-3 border-t border-blue-500/20 flex items-center justify-between">
+        <div className="flex items-center gap-2">
+          <span className="text-[10px] uppercase tracking-widest text-gray-500">Activity</span>
+          {isWriting && lastOp && (
+            <span
+              className={`px-1.5 py-0.5 rounded text-[10px] font-medium border ${
+                OPERATION_STYLES[lastOp] ?? OPERATION_STYLES.INSERT
+              }`}
+            >
+              {lastOp}
+            </span>
           )}
         </div>
-
-        {/* Operation history timeline */}
-        {operationHistory.length > 0 && (
-          <div className="mb-4">
-            <div className="flex items-center gap-2 overflow-x-auto pb-2">
-              <span className="text-xs text-gray-500 whitespace-nowrap">Recent:</span>
-              {operationHistory.map((op) => (
-                <div
-                  key={op.id}
-                  className={`px-2 py-1 rounded text-xs font-medium border whitespace-nowrap animate-slide-in ${getOperationColor(
-                    op.operation
-                  )}`}
-                >
-                  {op.operation}
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {/* Recent rows preview */}
-        {recentRows.length > 0 && (
-          <div className="space-y-2">
-            <h4 className="text-sm font-medium text-gray-400 mb-2">Latest Entries</h4>
-            <div className="space-y-2 max-h-64 overflow-y-auto">
-              {recentRows.slice(0, 5).map((row, index) => (
-                <div
-                  key={`${tableName}-${row.id || row.ts_ms || index}`}
-                  className="bg-gray-800/40 rounded-lg p-3 border border-gray-700/30 hover:border-gray-600/50 transition-all animate-slide-in"
-                  style={{ animationDelay: `${index * 50}ms` }}
-                >
-                  <div className="grid grid-cols-2 gap-2 text-xs">
-                    {Object.entries(row)
-                      .slice(0, 6)
-                      .map(([key, value]) => (
-                        <div key={key} className="flex flex-col">
-                          <span className="text-gray-500 mb-1">{key}</span>
-                          <span className="text-gray-300 font-mono truncate">
-                            {value !== null && value !== undefined
-                              ? typeof value === 'object'
-                                ? JSON.stringify(value)
-                                : String(value)
-                              : 'null'}
-                          </span>
-                        </div>
-                      ))}
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {/* Empty state */}
-        {recentRows.length === 0 && (
-          <div className="text-center py-8 text-gray-500">
-            <p className="text-sm">No data yet</p>
-          </div>
-        )}
-
-        {/* Activity indicator */}
-        <div className="mt-4 pt-3 border-t border-gray-700/50">
-          <div className="flex items-center justify-between text-xs text-gray-500">
-            <span>Activity</span>
-            <div className="flex items-center gap-2">
-              {isPulsing ? (
-                <>
-                  <div className="w-2 h-2 rounded-full bg-green-500 animate-ping" />
-                  <span className="text-green-500">Active</span>
-                </>
-              ) : (
-                <>
-                  <div className="w-2 h-2 rounded-full bg-gray-600" />
-                  <span>Idle</span>
-                </>
-              )}
-            </div>
-          </div>
+        <div className="flex items-center gap-2">
+          {lastOpAt != null && (
+            <span className="font-mono text-[10px] text-gray-500 tabular-nums">
+              {formatEpoch(lastOpAt)}
+            </span>
+          )}
+          {isWriting ? (
+            <>
+              <span className="relative flex w-2 h-2">
+                <span className="absolute inline-flex w-full h-full rounded-full bg-green-500 opacity-60 animate-ping" />
+                <span className="relative inline-flex w-2 h-2 rounded-full bg-green-500" />
+              </span>
+              <span className="text-xs font-medium text-green-400">Writing</span>
+            </>
+          ) : (
+            <>
+              <span className="w-2 h-2 rounded-full bg-gray-600" />
+              <span className="text-xs text-gray-500">Idle</span>
+            </>
+          )}
         </div>
-      </Card>
+      </div>
     </div>
   );
 };

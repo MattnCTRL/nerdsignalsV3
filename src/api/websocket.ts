@@ -290,7 +290,15 @@ export function broadcastDatabaseOperation(
   table: string,
   operation: 'INSERT' | 'UPDATE' | 'DELETE',
   rowData: any,
-  rowCount?: number
+  rowCount?: number,
+  stats?: {
+    /** Current total row count of the affected table */
+    tableRowCount?: number;
+    /** Cumulative operations observed across all tables since server start */
+    totalOpsSinceStart?: number;
+    /** Operations per minute over a rolling window (all tables) */
+    opsPerMinute?: number;
+  }
 ): void {
   const event: WebSocketEvent = {
     type: 'database_operation',
@@ -299,6 +307,8 @@ export function broadcastDatabaseOperation(
       operation,
       rowData,
       rowCount,
+      // Additive fields — older clients ignore them.
+      ...stats,
     },
     timestamp: Date.now(),
   };
