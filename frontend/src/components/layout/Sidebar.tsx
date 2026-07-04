@@ -72,8 +72,8 @@ export function Sidebar() {
   ];
 
   return (
-    <aside className="bg-gray-800 dark:bg-gray-950 text-white w-64 flex-shrink-0 border-r border-gray-700 dark:border-gray-800">
-      <div className="px-4 py-6">
+    <aside className="bg-gray-800 dark:bg-gray-950 text-white w-52 flex-shrink-0 border-r border-gray-700 dark:border-gray-800">
+      <div className="px-2.5 py-5">
         <nav className="space-y-1">
           {navItems.map((item) => (
             <NavLink
@@ -82,15 +82,15 @@ export function Sidebar() {
               end={item.path === '/'}
               className={({ isActive }) =>
                 clsx(
-                  'flex items-center space-x-3 px-4 py-3 rounded-lg transition-colors',
+                  'flex items-center gap-2.5 px-3 py-2 rounded-lg transition-colors',
                   isActive
                     ? 'bg-gray-900 dark:bg-gray-800 text-white'
                     : 'text-gray-300 dark:text-gray-400 hover:bg-gray-700 dark:hover:bg-gray-800 hover:text-white'
                 )
               }
             >
-              {item.icon}
-              <span className="font-medium">{item.name}</span>
+              <span className="flex-shrink-0">{item.icon}</span>
+              <span className="text-sm font-medium">{item.name}</span>
             </NavLink>
           ))}
         </nav>
