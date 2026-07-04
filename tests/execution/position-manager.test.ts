@@ -14,6 +14,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type Database from 'better-sqlite3';
 import { createTestDb } from './test-db.js';
 import { PositionManager } from '../../src/execution/position-manager.js';
+import { computeLotThresholds } from '../../src/algorithm/edge-gate.js';
 
 const dbHolder = vi.hoisted(() => ({ db: null as any }));
 
@@ -286,5 +287,88 @@ describe('dust lot handling', () => {
 
     expect(pm.getCheapestOpenLotCost()).toBeNull();
     expect(pm.getTradableLotCount()).toBe(0);
+  });
+});
+
+describe('computeLotThresholds pins the lot-selection gates', () => {
+  // The dashboard displays computeLotThresholds output as each lot's gate
+  // prices, so the helper's boundary semantics must match the selection
+  // queries exactly: sellable iff price >= sellTargetPrice (inclusive),
+  // stop-loss eligible iff price <= stopLossPrice (inclusive).
+
+  it('a lot exactly AT its sell target is sellable; a cent below is not', () => {
+    const pm = new PositionManager(true);
+    const minExitProfitPct = 0.15;
+    const feeAllowancePct = 0.036;
+    // Deliberately non-round cost so the target is not exactly representable
+    const cost = 153.2789;
+    const lotId = seedLot({ qty: 1, cost });
+
+    const { sellTargetPrice } = computeLotThresholds({
+      avgCostPerBase: cost,
+      minExitProfitPct,
+      feeAllowancePct,
+      stopLossPct: 2.0,
+    });
+
+    const atTarget = pm.getSellableLots(sellTargetPrice, minExitProfitPct, feeAllowancePct);
+    expect(atTarget.map((l) => l.id)).toEqual([lotId]);
+
+    const centBelow = pm.getSellableLots(
+      sellTargetPrice - 0.01,
+      minExitProfitPct,
+      feeAllowancePct
+    );
+    expect(centBelow).toEqual([]);
+  });
+
+  it('the sell target splits sellable from unsellable across many costs', () => {
+    const pm = new PositionManager(true);
+    const minExitProfitPct = 0.15;
+    const feeAllowancePct = 0.045;
+    const costs = [83.17, 100, 119.99, 153.2789, 250.5];
+
+    for (const cost of costs) {
+      seedLot({ qty: 1, cost });
+      const { sellTargetPrice } = computeLotThresholds({
+        avgCostPerBase: cost,
+        minExitProfitPct,
+        feeAllowancePct,
+        stopLossPct: 2.0,
+      });
+
+      const at = pm.getSellableLots(sellTargetPrice, minExitProfitPct, feeAllowancePct);
+      expect(at.map((l) => l.avg_cost_per_base)).toContain(cost);
+
+      const below = pm.getSellableLots(sellTargetPrice - 0.01, minExitProfitPct, feeAllowancePct);
+      expect(below.map((l) => l.avg_cost_per_base)).not.toContain(cost);
+    }
+  });
+
+  it('a lot exactly AT its stop-loss floor is cut-eligible; a cent above is not', () => {
+    const pm = new PositionManager(true);
+    const stopLossPct = 2.0;
+    const cost = 153.2789;
+    const lotId = seedLot({ qty: 1, cost });
+
+    const { stopLossPrice } = computeLotThresholds({
+      avgCostPerBase: cost,
+      minExitProfitPct: 0.15,
+      feeAllowancePct: 0.036,
+      stopLossPct,
+    });
+
+    const atFloor = pm.getStopLossLots(stopLossPrice, stopLossPct);
+    expect(atFloor.map((l) => l.id)).toEqual([lotId]);
+
+    const centAbove = pm.getStopLossLots(stopLossPrice + 0.01, stopLossPct);
+    expect(centAbove).toEqual([]);
+  });
+
+  it('an Infinity fee allowance (failed-closed price) makes nothing sellable', () => {
+    const pm = new PositionManager(true);
+    seedLot({ qty: 1, cost: 100 });
+
+    expect(pm.getSellableLots(1_000_000, 0.15, Infinity)).toEqual([]);
   });
 });

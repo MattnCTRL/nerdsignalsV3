@@ -5,8 +5,10 @@
 
 import { describe, it, expect } from 'vitest';
 import {
-  evaluateEdgeGate,
+  computeLotThresholds,
+  estimateFeeAllowancePct,
   estimateRoundTripCostPct,
+  evaluateEdgeGate,
   type EdgeGateInput,
 } from '../../src/algorithm/edge-gate.js';
 
@@ -286,5 +288,105 @@ describe('estimateRoundTripCostPct', () => {
     });
 
     expect(cost).toBe(Infinity);
+  });
+});
+
+describe('estimateFeeAllowancePct', () => {
+  it('charges two fills of per-tx fees against the minimum trade notional', () => {
+    // (15_000 lamports / 1e9) * $150 = $0.00225 per tx; two fills = $0.0045;
+    // over $10 min trade = 0.045% of notional
+    const pct = estimateFeeAllowancePct({
+      price: 150,
+      feeLamportsPerTx: 15_000,
+      tipLamports: 0,
+      minTradeUsdc: 10,
+    });
+
+    expect(pct).toBeCloseTo(0.045, 12);
+  });
+
+  it('adds tip lamports to every fill when provided', () => {
+    // ((15_000 + 100_000) / 1e9) * $150 = $0.01725 per tx; two fills over $10 = 0.345%
+    const pct = estimateFeeAllowancePct({
+      price: 150,
+      feeLamportsPerTx: 15_000,
+      tipLamports: 100_000,
+      minTradeUsdc: 10,
+    });
+
+    expect(pct).toBeCloseTo(0.345, 12);
+  });
+
+  it('fails closed (Infinity) on a non-positive or non-finite price', () => {
+    const base = { feeLamportsPerTx: 15_000, minTradeUsdc: 10 };
+
+    expect(estimateFeeAllowancePct({ ...base, price: 0 })).toBe(Infinity);
+    expect(estimateFeeAllowancePct({ ...base, price: -1 })).toBe(Infinity);
+    expect(estimateFeeAllowancePct({ ...base, price: NaN })).toBe(Infinity);
+    expect(estimateFeeAllowancePct({ ...base, price: Infinity })).toBe(Infinity);
+  });
+});
+
+describe('computeLotThresholds', () => {
+  it('computes the sell target as cost + min profit + fee allowance', () => {
+    const { sellTargetPrice } = computeLotThresholds({
+      avgCostPerBase: 100,
+      minExitProfitPct: 0.15,
+      feeAllowancePct: 0.05,
+      stopLossPct: 2.0,
+    });
+
+    // 100 * (1 + (0.15 + 0.05) / 100) = 100.2
+    expect(sellTargetPrice).toBeCloseTo(100.2, 10);
+  });
+
+  it('computes the stop-loss floor as cost minus stopLossPct', () => {
+    const { stopLossPrice } = computeLotThresholds({
+      avgCostPerBase: 100,
+      minExitProfitPct: 0.15,
+      feeAllowancePct: 0.05,
+      stopLossPct: 2.0,
+    });
+
+    // 100 * (1 - 2 / 100) = 98
+    expect(stopLossPrice).toBeCloseTo(98, 10);
+  });
+
+  it('collapses to the cost basis when every margin is zero', () => {
+    const thresholds = computeLotThresholds({
+      avgCostPerBase: 153.25,
+      minExitProfitPct: 0,
+      feeAllowancePct: 0,
+      stopLossPct: 0,
+    });
+
+    expect(thresholds.sellTargetPrice).toBe(153.25);
+    expect(thresholds.stopLossPrice).toBe(153.25);
+  });
+
+  it('a failed-closed (Infinity) fee allowance makes the target unreachable', () => {
+    const { sellTargetPrice } = computeLotThresholds({
+      avgCostPerBase: 100,
+      minExitProfitPct: 0.15,
+      feeAllowancePct: Infinity,
+      stopLossPct: 2.0,
+    });
+
+    expect(sellTargetPrice).toBe(Infinity);
+    expect(150 >= sellTargetPrice).toBe(false);
+  });
+
+  it('matches a hand-computed real-world case (SOL at $83.42 cost)', () => {
+    // cost 83.42, 0.15% margin + 0.036% fees => 83.42 * 1.00186 = 83.5751612
+    const { sellTargetPrice, stopLossPrice } = computeLotThresholds({
+      avgCostPerBase: 83.42,
+      minExitProfitPct: 0.15,
+      feeAllowancePct: 0.036,
+      stopLossPct: 2.0,
+    });
+
+    expect(sellTargetPrice).toBeCloseTo(83.5751612, 6);
+    // 83.42 * 0.98 = 81.7516
+    expect(stopLossPrice).toBeCloseTo(81.7516, 10);
   });
 });

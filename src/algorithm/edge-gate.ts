@@ -14,6 +14,9 @@ export type { EdgeGateInput, EdgeGateResult } from '../types/algorithm.js';
 
 const LAMPORTS_PER_SOL = 1e9;
 
+/** Solana base transaction fee (lamports) added on top of the priority fee */
+export const BASE_TX_FEE_LAMPORTS = 5000;
+
 /**
  * Evaluate the edge gate for a proposed trade.
  *
@@ -137,4 +140,63 @@ export function estimateRoundTripCostPct(args: {
   const cost = Math.max(0, spreadPct) + 2 * avgPriceImpactPct + 2 * feePctPerTx;
 
   return Math.max(cost, baseCostBps / 100);
+}
+
+/**
+ * Fee allowance (percent of notional) for the SELL profit gate: two fills'
+ * worth of per-transaction fees over minTradeUsdc, using the same fee math as
+ * the edge gate (estimateRoundTripCostPct). The smallest executable trade
+ * carries the highest per-unit fixed fees, so a gate built on minTradeUsdc
+ * can only be stricter than the trade it approves, never weaker.
+ *
+ * Fails closed: an unusable price returns Infinity, which makes every sell
+ * target unreachable (nothing is sellable).
+ */
+export function estimateFeeAllowancePct(args: {
+  price: number;
+  feeLamportsPerTx: number;
+  tipLamports?: number;
+  minTradeUsdc: number;
+}): number {
+  const { price, feeLamportsPerTx, tipLamports = 0, minTradeUsdc } = args;
+
+  if (!Number.isFinite(price) || price <= 0) {
+    return Infinity; // fail closed: an unusable price makes nothing sellable
+  }
+
+  const feeUsdPerTx = ((feeLamportsPerTx + tipLamports) / LAMPORTS_PER_SOL) * price;
+  return ((2 * feeUsdPerTx) / minTradeUsdc) * 100;
+}
+
+export interface LotThresholds {
+  /** Profit gate target: the engine may sell the lot iff price >= this */
+  sellTargetPrice: number;
+  /** Stop-loss floor: the stop-loss step may cut the lot iff price <= this */
+  stopLossPrice: number;
+}
+
+/**
+ * Per-lot gate prices — THE single definition of the engine's lot threshold
+ * math. PositionManager's sellable / stop-loss lot selection and the
+ * dashboard's open-lots endpoint both consume this function, so the prices
+ * the UI displays are exactly the prices the engine gates with.
+ *
+ *   sellTargetPrice = avgCostPerBase * (1 + (minExitProfitPct + feeAllowancePct) / 100)
+ *   stopLossPrice   = avgCostPerBase * (1 - stopLossPct / 100)
+ *
+ * Sellability is `price >= sellTargetPrice` (inclusive); stop-loss
+ * eligibility is `price <= stopLossPrice` (inclusive).
+ */
+export function computeLotThresholds(args: {
+  avgCostPerBase: number;
+  minExitProfitPct: number;
+  feeAllowancePct: number;
+  stopLossPct: number;
+}): LotThresholds {
+  const { avgCostPerBase, minExitProfitPct, feeAllowancePct, stopLossPct } = args;
+
+  return {
+    sellTargetPrice: avgCostPerBase * (1 + (minExitProfitPct + feeAllowancePct) / 100),
+    stopLossPrice: avgCostPerBase * (1 - stopLossPct / 100),
+  };
 }

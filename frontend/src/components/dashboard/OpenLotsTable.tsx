@@ -21,7 +21,24 @@ interface Lot {
   currentPrice?: number;
   unrealizedPnl?: number;
   unrealizedPnlPct?: number;
+  /**
+   * Engine gate thresholds, present only on newer backends — computed
+   * server-side by the same code the engine gates with. When absent (older
+   * backend, WS fallback snapshot) the column renders an em dash; the client
+   * must NOT compute these itself.
+   */
+  sell_target_price?: number | null;
+  stop_loss_price?: number | null;
+  sellable_now?: boolean | null;
+  pct_to_target?: number | null;
 }
+
+const SELL_TARGET_TOOLTIP =
+  'Cost + 0.15% margin + fee allowance — the engine only sells above this';
+
+/** Finite-number guard for optional/nullable server fields */
+const num = (value: number | null | undefined): number | null =>
+  typeof value === 'number' && isFinite(value) ? value : null;
 
 export function OpenLotsTable() {
   // Get WebSocket data
@@ -98,6 +115,12 @@ export function OpenLotsTable() {
                   <th className="px-2 py-2 text-left font-semibold text-gray-400 text-[10px]">ID</th>
                   <th className="px-2 py-2 text-right font-semibold text-gray-400 text-[10px]">QTY</th>
                   <th className="px-2 py-2 text-right font-semibold text-gray-400 text-[10px]">COST</th>
+                  <th
+                    className="px-2 py-2 text-right font-semibold text-gray-400 text-[10px] cursor-help"
+                    title={SELL_TARGET_TOOLTIP}
+                  >
+                    SELL ≥
+                  </th>
                   <th className="px-2 py-2 text-right font-semibold text-gray-400 text-[10px]">P&L</th>
                 </tr>
               </thead>
@@ -115,6 +138,13 @@ export function OpenLotsTable() {
                     currentPrice != null && avgCost > 0
                       ? ((currentPrice - avgCost) / avgCost) * 100
                       : (lot.unrealizedPnlPct ?? null);
+
+                  // Engine gate thresholds: server-computed only. Absent
+                  // fields (older backend, WS snapshot) render an em dash.
+                  const sellTarget = num(lot.sell_target_price);
+                  const stopLoss = num(lot.stop_loss_price);
+                  const pctToTarget = num(lot.pct_to_target);
+                  const sellableNow = lot.sellable_now === true;
 
                   return (
                     <tr key={lot.id} className="hover:bg-blue-500/5 transition-colors">
@@ -134,6 +164,27 @@ export function OpenLotsTable() {
                         <div className="font-mono text-[11px] text-gray-200">
                           ${formatNumber(lot.avgCostPerBase, 2)}
                         </div>
+                      </td>
+                      <td className="px-2 py-2 text-right cursor-help" title={SELL_TARGET_TOOLTIP}>
+                        <div className="font-mono text-[11px] text-gray-200">
+                          {sellTarget != null ? `$${formatNumber(sellTarget, 4)}` : '—'}
+                        </div>
+                        {sellableNow ? (
+                          <span className="inline-block px-1 py-px rounded bg-green-500/15 text-green-400 text-[9px] font-semibold uppercase tracking-wide">
+                            sellable
+                          </span>
+                        ) : (
+                          pctToTarget != null && (
+                            <div className="font-mono text-[10px] text-gray-500">
+                              {`${pctToTarget >= 0 ? '+' : ''}${formatNumber(pctToTarget, 2)}% away`}
+                            </div>
+                          )
+                        )}
+                        {stopLoss != null && (
+                          <div className="font-mono text-[10px] text-red-400/50">
+                            SL ${formatNumber(stopLoss, 2)}
+                          </div>
+                        )}
                       </td>
                       <td className="px-2 py-2 text-right">
                         <div

@@ -3,6 +3,7 @@
  * Manages lot-based position tracking and P&L calculation
  */
 
+import { computeLotThresholds } from '../algorithm/edge-gate.js';
 import { getDatabase } from '../lib/database.js';
 import { getLogger } from '../lib/logger.js';
 
@@ -376,6 +377,9 @@ export class PositionManager {
    * Open/partial lots that can be sold at currentPrice while clearing cost
    * basis plus fees by at least minExitProfitPct:
    *   currentPrice >= avg_cost_per_base * (1 + (minExitProfitPct + feeAllowancePct) / 100)
+   * The threshold math lives in computeLotThresholds — the shared helper the
+   * open-lots endpoint also uses — so the sell targets shown on the dashboard
+   * are exactly what this gate enforces.
    * Ordered HIGHEST avg_cost_per_base first — selling the most expensive lot
    * that is still profitable minimizes the cost basis left at risk.
    */
@@ -384,25 +388,18 @@ export class PositionManager {
     minExitProfitPct: number,
     feeAllowancePct: number
   ): Lot[] {
-    const db = getDatabase();
-
     try {
-      const lots = db
-        .prepare(`
-          SELECT l.* FROM lots l
-          INNER JOIN fills f ON l.opened_fill_id = f.id
-          WHERE l.status IN ('OPEN', 'PARTIAL')
-            AND f.simulated = ?
-            AND ? >= l.avg_cost_per_base * (1 + ? / 100.0)
-          ORDER BY l.avg_cost_per_base DESC
-        `)
-        .all(
-          this.simulationMode ? 1 : 0,
-          currentPrice,
-          minExitProfitPct + feeAllowancePct
-        ) as Lot[];
-
-      return lots;
+      return this.getOpenLots()
+        .filter((lot) => {
+          const { sellTargetPrice } = computeLotThresholds({
+            avgCostPerBase: lot.avg_cost_per_base,
+            minExitProfitPct,
+            feeAllowancePct,
+            stopLossPct: 0,
+          });
+          return currentPrice >= sellTargetPrice;
+        })
+        .sort((a, b) => b.avg_cost_per_base - a.avg_cost_per_base);
     } catch (error) {
       logger.error({ error }, 'Failed to get sellable lots');
       throw error;
@@ -413,6 +410,8 @@ export class PositionManager {
    * Open/partial lots whose cost basis is at least stopLossPct above
    * currentPrice:
    *   currentPrice <= avg_cost_per_base * (1 - stopLossPct / 100)
+   * The floor price comes from computeLotThresholds (shared with the
+   * open-lots endpoint). Dust lots never trigger stop-loss sells.
    * Ordered deepest loss first (highest avg_cost_per_base first).
    */
   getStopLossLots(currentPrice: number, stopLossPct: number): Lot[] {
@@ -426,12 +425,20 @@ export class PositionManager {
           WHERE l.status IN ('OPEN', 'PARTIAL')
             AND l.qty_remaining >= ${DUST_LOT_SOL}
             AND f.simulated = ?
-            AND ? <= l.avg_cost_per_base * (1 - ? / 100.0)
-          ORDER BY l.avg_cost_per_base DESC
         `)
-        .all(this.simulationMode ? 1 : 0, currentPrice, stopLossPct) as Lot[];
+        .all(this.simulationMode ? 1 : 0) as Lot[];
 
-      return lots;
+      return lots
+        .filter((lot) => {
+          const { stopLossPrice } = computeLotThresholds({
+            avgCostPerBase: lot.avg_cost_per_base,
+            minExitProfitPct: 0,
+            feeAllowancePct: 0,
+            stopLossPct,
+          });
+          return currentPrice <= stopLossPrice;
+        })
+        .sort((a, b) => b.avg_cost_per_base - a.avg_cost_per_base);
     } catch (error) {
       logger.error({ error }, 'Failed to get stop-loss lots');
       throw error;

@@ -4,6 +4,12 @@
  */
 
 import { Router, type Request, type Response } from 'express';
+import {
+  BASE_TX_FEE_LAMPORTS,
+  computeLotThresholds,
+  estimateFeeAllowancePct,
+} from '../../algorithm/edge-gate.js';
+import { loadConfig } from '../../lib/config-loader.js';
 import { getDatabase } from '../../lib/database.js';
 import { getLogger } from '../../lib/logger.js';
 import { getSimulationMode } from '../../lib/state-manager.js';
@@ -17,6 +23,88 @@ const logger = getLogger('api:positions');
 // leak into live P&L (and vice versa).
 function currentSimulatedFlag(): 0 | 1 {
   return getSimulationMode() ? 1 : 0;
+}
+
+interface ThresholdGate {
+  minExitProfitPct: number;
+  stopLossPct: number;
+  feeAllowancePct: number;
+}
+
+/**
+ * Gate parameters for per-lot threshold prices, built from live config with
+ * the SAME fee-allowance math the trading runner's SELL profit gate uses
+ * (estimateFeeAllowancePct over min_trade_usdc; tip lamports only when live
+ * with JITO enabled). Returns null when config cannot be loaded — the lots
+ * payload then carries null threshold fields instead of failing the request.
+ */
+function loadThresholdGate(currentPrice: number): ThresholdGate | null {
+  try {
+    const config = loadConfig();
+    const tipLamports =
+      !getSimulationMode() && config.jito.enabled ? config.jito.tip_lamports_min : 0;
+
+    return {
+      minExitProfitPct: config.risk.min_exit_profit_pct,
+      stopLossPct: config.risk.stop_loss_pct,
+      feeAllowancePct: estimateFeeAllowancePct({
+        price: currentPrice,
+        feeLamportsPerTx: config.execution.priority_fee_lamports + BASE_TX_FEE_LAMPORTS,
+        tipLamports,
+        minTradeUsdc: config.execution.min_trade_usdc,
+      }),
+    };
+  } catch (error) {
+    logger.warn({ error }, 'Failed to load config for lot threshold prices');
+    return null;
+  }
+}
+
+/**
+ * Per-lot threshold fields (additive): the profit-gate sell target, the
+ * stop-loss floor, whether the lot is sellable at currentPrice (the exact
+ * comparison PositionManager.getSellableLots applies), and the signed
+ * percent move from currentPrice to the target. Null when not computable
+ * (no quote yet, or config unavailable).
+ */
+function lotThresholdFields(
+  avgCostPerBase: number,
+  currentPrice: number,
+  gate: ThresholdGate | null
+): Pick<LotDetails, 'sell_target_price' | 'stop_loss_price' | 'sellable_now' | 'pct_to_target'> {
+  const fields: Pick<
+    LotDetails,
+    'sell_target_price' | 'stop_loss_price' | 'sellable_now' | 'pct_to_target'
+  > = {
+    sell_target_price: null,
+    stop_loss_price: null,
+    sellable_now: null,
+    pct_to_target: null,
+  };
+
+  if (!gate || !Number.isFinite(avgCostPerBase)) {
+    return fields;
+  }
+
+  const thresholds = computeLotThresholds({
+    avgCostPerBase,
+    minExitProfitPct: gate.minExitProfitPct,
+    feeAllowancePct: gate.feeAllowancePct,
+    stopLossPct: gate.stopLossPct,
+  });
+
+  if (Number.isFinite(thresholds.stopLossPrice)) {
+    fields.stop_loss_price = thresholds.stopLossPrice;
+  }
+
+  if (Number.isFinite(thresholds.sellTargetPrice) && currentPrice > 0) {
+    fields.sell_target_price = thresholds.sellTargetPrice;
+    // Same inclusive comparison the engine's profit gate applies
+    fields.sellable_now = currentPrice >= thresholds.sellTargetPrice;
+    fields.pct_to_target = ((thresholds.sellTargetPrice - currentPrice) / currentPrice) * 100;
+  }
+
+  return fields;
 }
 
 export function createPositionsRouter(): Router {
@@ -187,7 +275,11 @@ export function createPositionsRouter(): Router {
         `)
         .all(currentSimulatedFlag()) as Lot[];
 
-      // Add unrealized P&L to each lot
+      // Gate parameters for per-lot threshold prices (same math as the
+      // trading runner's SELL profit gate / stop-loss step)
+      const thresholdGate = loadThresholdGate(currentPrice);
+
+      // Add unrealized P&L and engine gate thresholds to each lot
       const lotsWithDetails: LotDetails[] = openLots.map((lot) => {
         const unrealizedPnl = lot.qtyRemaining * (currentPrice - lot.avgCostPerBase);
         const costBasis = lot.qtyRemaining * lot.avgCostPerBase;
@@ -198,6 +290,7 @@ export function createPositionsRouter(): Router {
           currentPrice,
           unrealizedPnl,
           unrealizedPnlPct,
+          ...lotThresholdFields(lot.avgCostPerBase, currentPrice, thresholdGate),
         };
       });
 

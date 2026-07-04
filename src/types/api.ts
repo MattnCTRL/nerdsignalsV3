@@ -72,6 +72,18 @@ export interface LotDetails extends Lot {
   currentPrice?: number;
   unrealizedPnl?: number;
   unrealizedPnlPct?: number;
+  /**
+   * Profit-gate target price: the engine may only sell this lot at or above
+   * this price (cost + min_exit_profit_pct + fee allowance). Null when not
+   * computable (no quote yet, or config unavailable).
+   */
+  sell_target_price?: number | null;
+  /** Stop-loss floor: the stop-loss step may cut the lot at or below this price */
+  stop_loss_price?: number | null;
+  /** currentPrice >= sell_target_price — the exact comparison the engine gates with */
+  sellable_now?: boolean | null;
+  /** Signed percent from currentPrice to sell_target_price (positive = below target) */
+  pct_to_target?: number | null;
 }
 
 // ============================================================================

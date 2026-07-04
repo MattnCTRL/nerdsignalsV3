@@ -24,7 +24,11 @@ import {
 } from '../lib/state-manager.js';
 import { calculateRSI, calculateMomentum } from '../lib/math-utils.js';
 import { executeAlgorithm, validateInputs, createAlgorithmInputs } from '../algorithm/index.js';
-import { estimateRoundTripCostPct } from '../algorithm/edge-gate.js';
+import {
+  BASE_TX_FEE_LAMPORTS,
+  estimateFeeAllowancePct,
+  estimateRoundTripCostPct,
+} from '../algorithm/edge-gate.js';
 import { JupiterClient } from '../execution/jupiter-client.js';
 import { SolanaClient } from '../execution/solana-client.js';
 import { JITOClient } from '../execution/jito-client.js';
@@ -40,9 +44,6 @@ const logger = getLogger('trading-runner');
 
 /** USDC mint on mainnet (used for live min-balance circuit breaker checks) */
 const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
-
-/** Solana base transaction fee (lamports) added on top of the priority fee */
-const BASE_TX_FEE_LAMPORTS = 5000;
 
 /** Position at or below this many SOL is considered flat (dust) */
 const FLAT_POSITION_SOL = 0.01;
@@ -1170,22 +1171,20 @@ class TradingRunnerService {
 
   /**
    * Fee allowance (percent of notional) for the SELL profit gate: two fills'
-   * worth of per-transaction fees, using the same fee math as the edge gate
-   * (estimateRoundTripCostPct). min_trade_usdc is used as the notional — the
-   * smallest executable trade carries the highest per-unit fixed fees, so
-   * the gate can only be stricter than the trade it approves.
+   * worth of per-transaction fees, using the same fee math as the edge gate.
+   * Delegates to the shared estimateFeeAllowancePct helper (also used by the
+   * open-lots endpoint) so the dashboard shows exactly this gate's numbers.
    */
   private estimateFeeAllowancePct(price: number): number {
-    if (!Number.isFinite(price) || price <= 0) {
-      return Infinity; // fail closed: an unusable price makes nothing sellable
-    }
-
-    const feeLamportsPerTx = this.config.execution.priority_fee_lamports + BASE_TX_FEE_LAMPORTS;
     const tipLamports =
       !this.simulationMode && this.config.jito.enabled ? this.config.jito.tip_lamports_min : 0;
 
-    const feeUsdPerTx = ((feeLamportsPerTx + tipLamports) / 1e9) * price;
-    return ((2 * feeUsdPerTx) / this.config.execution.min_trade_usdc) * 100;
+    return estimateFeeAllowancePct({
+      price,
+      feeLamportsPerTx: this.config.execution.priority_fee_lamports + BASE_TX_FEE_LAMPORTS,
+      tipLamports,
+      minTradeUsdc: this.config.execution.min_trade_usdc,
+    });
   }
 
   /**
