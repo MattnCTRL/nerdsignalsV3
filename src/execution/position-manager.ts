@@ -57,6 +57,22 @@ export interface Realization {
   hold_duration_seconds: number;
 }
 
+/**
+ * How reduceLots picks which lots a SELL fill consumes.
+ * - 'cheapest-first': lowest avg_cost_per_base first (historical behavior;
+ *   used by flatten mode, which may sell anything).
+ * - 'sellable-highest-cost-first': ONLY lots passing the profit gate at the
+ *   given price, most expensive first — sells the priciest lot that is still
+ *   profitable, minimizing the cost basis left at risk.
+ */
+export interface LotSelection {
+  mode: 'cheapest-first' | 'sellable-highest-cost-first';
+  /** Profit gate: minimum profit over cost basis, percent (sellable mode) */
+  minExitProfitPct?: number;
+  /** Profit gate: fee allowance, percent of notional (sellable mode) */
+  feeAllowancePct?: number;
+}
+
 export class PositionManager {
   private simulationMode: boolean = false;
 
@@ -126,9 +142,15 @@ export class PositionManager {
   }
 
   /**
-   * Reduce lots on SELL (best-gain-first algorithm)
+   * Reduce lots on SELL.
+   *
+   * lotSelection controls which lots the fill consumes (default
+   * 'cheapest-first', the historical behavior). With
+   * 'sellable-highest-cost-first' ONLY lots passing the profit gate at
+   * currentPrice are consumed, most expensive first; the gate parameters are
+   * taken from lotSelection.
    */
-  reduceLots(fillId: number, _currentPrice: number): Realization[] {
+  reduceLots(fillId: number, currentPrice: number, lotSelection?: LotSelection): Realization[] {
     const db = getDatabase();
     const realizations: Realization[] = [];
 
@@ -148,17 +170,24 @@ export class PositionManager {
 
       let remainingToSell = fill.base_qty;
 
-      // Get open lots ordered by best gain first (lowest cost)
+      // Select the lots this fill may consume, in consumption order.
       // Filter by simulation mode to ensure we only close lots from the same mode
-      const openLots = db
-        .prepare(`
-          SELECT l.* FROM lots l
-          INNER JOIN fills f ON l.opened_fill_id = f.id
-          WHERE l.status IN ('OPEN', 'PARTIAL')
-            AND f.simulated = ?
-          ORDER BY l.avg_cost_per_base ASC
-        `)
-        .all(this.simulationMode ? 1 : 0) as Lot[];
+      const openLots =
+        lotSelection?.mode === 'sellable-highest-cost-first'
+          ? this.getSellableLots(
+              currentPrice,
+              lotSelection.minExitProfitPct ?? 0,
+              lotSelection.feeAllowancePct ?? 0
+            )
+          : (db
+              .prepare(`
+                SELECT l.* FROM lots l
+                INNER JOIN fills f ON l.opened_fill_id = f.id
+                WHERE l.status IN ('OPEN', 'PARTIAL')
+                  AND f.simulated = ?
+                ORDER BY l.avg_cost_per_base ASC
+              `)
+              .all(this.simulationMode ? 1 : 0) as Lot[]);
 
       for (const lot of openLots) {
         if (remainingToSell <= 0) break;
@@ -331,6 +360,95 @@ export class PositionManager {
       return lots;
     } catch (error) {
       logger.error({ error }, 'Failed to get open lots');
+      throw error;
+    }
+  }
+
+  /**
+   * Open/partial lots that can be sold at currentPrice while clearing cost
+   * basis plus fees by at least minExitProfitPct:
+   *   currentPrice >= avg_cost_per_base * (1 + (minExitProfitPct + feeAllowancePct) / 100)
+   * Ordered HIGHEST avg_cost_per_base first — selling the most expensive lot
+   * that is still profitable minimizes the cost basis left at risk.
+   */
+  getSellableLots(
+    currentPrice: number,
+    minExitProfitPct: number,
+    feeAllowancePct: number
+  ): Lot[] {
+    const db = getDatabase();
+
+    try {
+      const lots = db
+        .prepare(`
+          SELECT l.* FROM lots l
+          INNER JOIN fills f ON l.opened_fill_id = f.id
+          WHERE l.status IN ('OPEN', 'PARTIAL')
+            AND f.simulated = ?
+            AND ? >= l.avg_cost_per_base * (1 + ? / 100.0)
+          ORDER BY l.avg_cost_per_base DESC
+        `)
+        .all(
+          this.simulationMode ? 1 : 0,
+          currentPrice,
+          minExitProfitPct + feeAllowancePct
+        ) as Lot[];
+
+      return lots;
+    } catch (error) {
+      logger.error({ error }, 'Failed to get sellable lots');
+      throw error;
+    }
+  }
+
+  /**
+   * Open/partial lots whose cost basis is at least stopLossPct above
+   * currentPrice:
+   *   currentPrice <= avg_cost_per_base * (1 - stopLossPct / 100)
+   * Ordered deepest loss first (highest avg_cost_per_base first).
+   */
+  getStopLossLots(currentPrice: number, stopLossPct: number): Lot[] {
+    const db = getDatabase();
+
+    try {
+      const lots = db
+        .prepare(`
+          SELECT l.* FROM lots l
+          INNER JOIN fills f ON l.opened_fill_id = f.id
+          WHERE l.status IN ('OPEN', 'PARTIAL')
+            AND f.simulated = ?
+            AND ? <= l.avg_cost_per_base * (1 - ? / 100.0)
+          ORDER BY l.avg_cost_per_base DESC
+        `)
+        .all(this.simulationMode ? 1 : 0, currentPrice, stopLossPct) as Lot[];
+
+      return lots;
+    } catch (error) {
+      logger.error({ error }, 'Failed to get stop-loss lots');
+      throw error;
+    }
+  }
+
+  /**
+   * Lowest avg_cost_per_base among open/partial lots, or null when flat.
+   */
+  getCheapestOpenLotCost(): number | null {
+    const db = getDatabase();
+
+    try {
+      const row = db
+        .prepare(`
+          SELECT MIN(l.avg_cost_per_base) AS min_cost
+          FROM lots l
+          INNER JOIN fills f ON l.opened_fill_id = f.id
+          WHERE l.status IN ('OPEN', 'PARTIAL')
+            AND f.simulated = ?
+        `)
+        .get(this.simulationMode ? 1 : 0) as { min_cost: number | null };
+
+      return row.min_cost;
+    } catch (error) {
+      logger.error({ error }, 'Failed to get cheapest open lot cost');
       throw error;
     }
   }

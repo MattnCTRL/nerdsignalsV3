@@ -14,10 +14,12 @@ export function usePositionSummary() {
   return useCachedQuery({
     queryKey: ['positions', 'summary'],
     queryFn: () => positionsAPI.getSummary(),
-    refetchInterval: 3000, // 3 seconds for live updates
-    staleTime: 1000,
+    // Modest cadence: the API budget is 100 req/min for the whole dashboard,
+    // and WebSocket events refresh trade data between polls.
+    refetchInterval: 30000,
+    staleTime: 10000,
     cacheTTL: 60 * 1000, // 1 minute cache for fallback
-    staleThreshold: 5000, // 5 second stale threshold
+    staleThreshold: 45000, // beyond one refetch interval
   });
 }
 
@@ -28,8 +30,8 @@ export function useOpenLots() {
   return useQuery({
     queryKey: ['positions', 'lots'],
     queryFn: () => positionsAPI.getLots(),
-    refetchInterval: 3000, // 3 seconds
-    staleTime: 1000,
+    refetchInterval: 15000,
+    staleTime: 5000,
   });
 }
 
@@ -51,8 +53,8 @@ export function usePerformance() {
   return useQuery({
     queryKey: ['positions', 'performance'],
     queryFn: () => positionsAPI.getPerformance(),
-    refetchInterval: 3000, // 3 seconds
-    staleTime: 1000,
+    refetchInterval: 15000,
+    staleTime: 5000,
   });
 }
 

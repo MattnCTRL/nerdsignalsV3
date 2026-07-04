@@ -18,7 +18,7 @@ import { getLogger } from '../lib/logger.js';
 import { JupiterClient } from './jupiter-client.js';
 import { SolanaClient } from './solana-client.js';
 import { JITOClient } from './jito-client.js';
-import { PositionManager } from './position-manager.js';
+import { PositionManager, type LotSelection } from './position-manager.js';
 import { parseFillFromChain, type ParsedFill } from './fill-parser.js';
 import { type ExecutionConfig, type JITOConfig, type SimulationConfig } from '../types/config.js';
 
@@ -31,6 +31,8 @@ export interface TradeRequest {
   /** Skip the min-trade-size check. Used for flatten-mode residual sells,
    *  which must close out positions smaller than min_trade_usdc. */
   bypassMinSize?: boolean;
+  /** SELL only: which lots the fill consumes (default cheapest-first). */
+  lotSelection?: LotSelection;
 }
 
 export interface TradeResult {
@@ -276,7 +278,7 @@ export class Trader {
       return this.pendingResult(signature, 'Confirmed but not yet parseable; left pending');
     }
 
-    const ingested = this.ingestParsedFill(parsed, request.side);
+    const ingested = this.ingestParsedFill(parsed, request.side, request.lotSelection);
 
     if (ingested.fillId === null) {
       // Landed-but-failed or degenerate — recorded (event / 'failed' row) by
@@ -362,7 +364,8 @@ export class Trader {
    */
   private ingestParsedFill(
     parsed: ParsedFill,
-    expectedSide?: 'BUY' | 'SELL'
+    expectedSide?: 'BUY' | 'SELL',
+    lotSelection?: LotSelection
   ): { fillId: number | null } {
     const db = getDatabase();
 
@@ -431,7 +434,7 @@ export class Trader {
       if (side === 'BUY') {
         this.positionManager.createLot(fillId);
       } else {
-        this.positionManager.reduceLots(fillId, parsed.swapPrice);
+        this.positionManager.reduceLots(fillId, parsed.swapPrice, lotSelection);
       }
 
       this.resolvePendingRow(parsed.signature, 'confirmed');
@@ -733,7 +736,7 @@ export class Trader {
     if (request.side === 'BUY') {
       this.positionManager.createLot(fillId);
     } else {
-      this.positionManager.reduceLots(fillId, executedPrice);
+      this.positionManager.reduceLots(fillId, executedPrice, request.lotSelection);
     }
 
     logger.info(

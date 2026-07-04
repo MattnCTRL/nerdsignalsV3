@@ -28,7 +28,12 @@ const h = vi.hoisted(() => ({
   db: null as any,
   config: null as any,
   statePath: '',
-  executeTradeCalls: [] as Array<{ side: 'BUY' | 'SELL'; notionalUsdc: number }>,
+  executeTradeCalls: [] as Array<{
+    side: 'BUY' | 'SELL';
+    notionalUsdc: number;
+    bypassMinSize?: boolean;
+    lotSelection?: { mode: string; minExitProfitPct?: number; feeAllowancePct?: number };
+  }>,
   algoCalls: [] as Array<{ inputs: any; costContext: any }>,
   makeAlgoOutput: null as null | ((inputs: any) => any),
   fillCounter: 0,
@@ -117,11 +122,20 @@ vi.mock('../../src/execution/jito-client.js', () => ({
 
 vi.mock('../../src/execution/trader.js', () => ({
   Trader: class MockTrader {
-    constructor() {
+    /** Real PositionManager handed over by the runner (position-manager is NOT mocked) */
+    private positionManager: any;
+
+    constructor(...args: any[]) {
       h.traderCtorCount += 1;
+      this.positionManager = args[2];
     }
 
-    async executeTrade(req: { side: 'BUY' | 'SELL'; notionalUsdc: number }) {
+    async executeTrade(req: {
+      side: 'BUY' | 'SELL';
+      notionalUsdc: number;
+      bypassMinSize?: boolean;
+      lotSelection?: any;
+    }) {
       if (h.tradeGate) {
         await h.tradeGate;
       }
@@ -139,22 +153,35 @@ vi.mock('../../src/execution/trader.js', () => ({
         };
       }
 
-      const price = 150;
+      // Mimic the real simulation path: execute at the latest quote mid price.
+      const quote = h.db
+        .prepare('SELECT mid_price FROM quotes ORDER BY timestamp DESC LIMIT 1')
+        .get() as { mid_price: number } | undefined;
+      const price = quote?.mid_price ?? 150;
       const qty = req.notionalUsdc / price;
       h.fillCounter += 1;
       const signature = `SIG_TEST_${h.fillCounter}`;
       // Mimic the real trader: record a fill so cooldown / trades-per-hour
       // checks observe executed trades.
-      h.db
+      const fill = h.db
         .prepare(
           `INSERT INTO fills (signature, timestamp, side, base_qty, quote_qty, price, slot, fee, confirmed_at, simulated)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(signature, Date.now(), req.side, qty, req.notionalUsdc, price, 0, 0, Date.now(), h.simulatedFlag);
+
+      // SELLs run real lot accounting (with the runner-provided lot
+      // selection) so tests can observe WHICH lots a sell consumes. BUYs
+      // deliberately do NOT create lots — several tests rely on executed
+      // buys leaving the book flat.
+      if (req.side === 'SELL' && this.positionManager) {
+        this.positionManager.reduceLots(fill.lastInsertRowid as number, price, req.lotSelection);
+      }
+
       return {
         success: true,
         signature,
-        fillId: null,
+        fillId: fill.lastInsertRowid as number,
         executedQty: qty,
         executedPrice: price,
         error: null,
@@ -213,6 +240,10 @@ function makeTestConfig(): any {
   config.execution.max_trades_per_hour = 12;
   config.risk.max_position_sol = 20;
   config.risk.max_exposure_usdc = 5000;
+  config.risk.max_open_lots = 8;
+  config.risk.min_exit_profit_pct = 0.15;
+  config.risk.stop_loss_pct = 2.0;
+  config.risk.entry_spacing_pct = 0.25;
   config.risk.circuit_breakers.max_loss_per_hour_usdc = 500;
   config.risk.circuit_breakers.max_loss_per_day_usdc = 2000;
   config.risk.circuit_breakers.min_balance_sol = 0.1;
@@ -541,8 +572,8 @@ describe('TradingRunnerService.executeTradingLoop', () => {
     expect(h.executeTradeCalls).toHaveLength(1);
     expect(h.executeTradeCalls[0]!.side).toBe('SELL');
     expect(h.executeTradeCalls[0]!.notionalUsdc).toBeCloseTo(75, 6);
-    // Position was not reduced (mock trader), so flatten_mode stays set
-    expect(loadState().flatten_mode).toBe(true);
+    // The sell unwound the whole position, so flatten completes and clears
+    expect(loadState().flatten_mode).toBe(false);
   });
 
   it('flatten mode is subject to the cooldown', async () => {
@@ -736,7 +767,9 @@ describe('TradingRunnerService.executeTradingLoop', () => {
   });
 
   it('live reconciliation subtracts fee burn since the baseline', async () => {
-    seedMarket({ price: 150 });
+    // Price 139 sits below the entry-spacing threshold of the 140-cost lot
+    // (139.65) so the follow-up BUY is allowed through the entry gates.
+    seedMarket({ price: 139 });
     h.config.simulation.enabled = false;
     h.config.risk.reconciliation.interval_loops = 1;
     h.simulatedFlag = 0;
@@ -810,7 +843,9 @@ describe('TradingRunnerService.executeTradingLoop', () => {
   });
 
   it('blocks a BUY when over the max position cap', async () => {
-    seedMarket({ price: 150 });
+    // Price 139 passes the entry-spacing gate (140-cost lot => threshold
+    // 139.65) so the max-position risk check is the binding constraint.
+    seedMarket({ price: 139 });
     seedOpenLot(25, 140); // over max_position_sol = 20
     h.makeAlgoOutput = (inputs: any) => buildAlgoOutput(inputs, { side: 'BUY', notional: 50 });
     const service = makeService();
@@ -927,5 +962,158 @@ describe('TradingRunnerService.executeTradingLoop', () => {
 
     expect(service.getStatus().running).toBe(false);
     expect(loadState().status).toBe('stopped');
+  });
+});
+
+// ─── Overnight failure replay ────────────────────────────────────────────────
+// Encodes the 2026-07-03 21:56 → 07:24 session failure: 8 lots averaged down
+// at 83.0-83.4 (like fills 2376-2383) while the EMA fell with the market, then
+// sells fired at 82.55-82.71 (price > fallen EMA) locking in losses, and the
+// cheapest-first lot consumption left the expensive lots underwater.
+
+describe('Overnight failure replay (profit-aware trading)', () => {
+  /** Lot cost ladder like fills 2376-2383 (12 buys in 13 min, 83.0-83.4) */
+  const LOT_COSTS = [83.0, 83.06, 83.11, 83.17, 83.23, 83.29, 83.34, 83.4];
+  const LOT_QTY_SOL = 1.2; // ~$100 buys at ~$83
+
+  function seedOvernightLots(): void {
+    for (const cost of LOT_COSTS) {
+      seedOpenLot(LOT_QTY_SOL, cost);
+    }
+  }
+
+  function countRealizations(): number {
+    return (h.db.prepare('SELECT COUNT(*) AS n FROM realizations').get() as { n: number }).n;
+  }
+
+  it('blocks the loss-locking SELL: nothing is sellable at 82.6 below 83.x cost basis', async () => {
+    // Price 82.6 is above the fallen EMA — the old EMA-only logic sold here,
+    // closing 83.0-83.4 lots at a loss.
+    seedMarket({ price: 82.6, ema: 82.5 });
+    seedOvernightLots();
+    h.makeAlgoOutput = (inputs: any) => buildAlgoOutput(inputs, { side: 'SELL', notional: 100 });
+    const service = makeService();
+
+    await service.executeTradingLoop();
+
+    // The algorithm ran and asked to SELL, but the profit gate skipped it
+    expect(h.algoCalls).toHaveLength(1);
+    expect(h.executeTradeCalls).toHaveLength(0);
+    // No realization below cost — the old behavior's loss is not recorded
+    expect(countRealizations()).toBe(0);
+  });
+
+  it('sells the HIGHEST-cost profitable lot first once price recovers to 83.6', async () => {
+    seedMarket({ price: 83.6 });
+    seedOvernightLots();
+    h.makeAlgoOutput = (inputs: any) => buildAlgoOutput(inputs, { side: 'SELL', notional: 50 });
+    const service = makeService();
+
+    await service.executeTradingLoop();
+
+    expect(h.executeTradeCalls).toHaveLength(1);
+    expect(h.executeTradeCalls[0]!.side).toBe('SELL');
+    expect(h.executeTradeCalls[0]!.lotSelection).toMatchObject({
+      mode: 'sellable-highest-cost-first',
+    });
+
+    // The sell consumed ONLY the most expensive (83.4) lot — at a profit
+    const realized = h.db
+      .prepare(
+        `SELECT r.realized_pnl, l.avg_cost_per_base
+         FROM realizations r INNER JOIN lots l ON r.lot_id = l.id`
+      )
+      .all() as Array<{ realized_pnl: number; avg_cost_per_base: number }>;
+    expect(realized.length).toBeGreaterThan(0);
+    for (const r of realized) {
+      expect(r.avg_cost_per_base).toBeCloseTo(83.4, 6);
+      expect(r.realized_pnl).toBeGreaterThan(0);
+    }
+
+    // The cheapest lot keeps its full quantity (no cheapest-first consumption)
+    const cheapest = h.db
+      .prepare('SELECT qty_remaining, status FROM lots WHERE avg_cost_per_base = 83.0')
+      .get() as { qty_remaining: number; status: string };
+    expect(cheapest.qty_remaining).toBeCloseTo(LOT_QTY_SOL, 9);
+    expect(cheapest.status).toBe('OPEN');
+  });
+
+  it('stop-loss cuts the deepest-loss lot at 81.3 (>2% below the 83.x lots), logging STOP_LOSS_EXIT', async () => {
+    seedMarket({ price: 81.3 });
+    seedOvernightLots();
+    // Even a BUY-happy algorithm must not run: the iteration is dedicated to the cut
+    h.makeAlgoOutput = (inputs: any) => buildAlgoOutput(inputs, { side: 'BUY', notional: 50 });
+    const service = makeService();
+
+    await service.executeTradingLoop();
+
+    expect(h.algoCalls).toHaveLength(0);
+    expect(h.executeTradeCalls).toHaveLength(1);
+    expect(h.executeTradeCalls[0]!.side).toBe('SELL');
+    // Deepest-loss lot = highest cost (83.4): notional = min(1.2 * 81.3, 100)
+    expect(h.executeTradeCalls[0]!.notionalUsdc).toBeCloseTo(LOT_QTY_SOL * 81.3, 6);
+
+    const events = h.db
+      .prepare("SELECT data FROM events WHERE event_type = 'STOP_LOSS_EXIT'")
+      .all() as Array<{ data: string }>;
+    expect(events).toHaveLength(1);
+    const data = JSON.parse(events[0]!.data);
+    expect(data.lot_cost_per_base).toBeCloseTo(83.4, 6);
+    expect(data.price).toBeCloseTo(81.3, 6);
+    expect(data.pnl).toBeLessThan(0);
+    expect(typeof data.lot_id).toBe('number');
+  });
+
+  it('blocks a BUY at 82.40 with the cheapest open lot at 82.31 (entry spacing)', async () => {
+    // 82.31 * (1 - 0.25/100) = 82.104: 82.40 is not spaced far enough below
+    seedMarket({ price: 82.4 });
+    seedOpenLot(LOT_QTY_SOL, 82.31);
+    h.makeAlgoOutput = (inputs: any) => buildAlgoOutput(inputs, { side: 'BUY', notional: 50 });
+    const service = makeService();
+
+    await service.executeTradingLoop();
+
+    expect(h.algoCalls).toHaveLength(1);
+    expect(h.executeTradeCalls).toHaveLength(0);
+  });
+
+  it('allows the BUY at 82.10, spaced entry_spacing_pct below the cheapest lot', async () => {
+    seedMarket({ price: 82.1 });
+    seedOpenLot(LOT_QTY_SOL, 82.31);
+    h.makeAlgoOutput = (inputs: any) => buildAlgoOutput(inputs, { side: 'BUY', notional: 50 });
+    const service = makeService();
+
+    await service.executeTradingLoop();
+
+    expect(h.executeTradeCalls).toHaveLength(1);
+    expect(h.executeTradeCalls[0]!.side).toBe('BUY');
+  });
+
+  it('blocks a BUY once max_open_lots lots are open', async () => {
+    // Price 82.5 passes the spacing gate (cheapest 83.0 => threshold 82.79)
+    // and triggers no stop-loss (83.4 * 0.98 = 81.73), so the open-lot cap is
+    // the binding constraint for the 8 seeded lots.
+    seedMarket({ price: 82.5 });
+    seedOvernightLots(); // 8 lots = risk.max_open_lots
+    h.makeAlgoOutput = (inputs: any) => buildAlgoOutput(inputs, { side: 'BUY', notional: 50 });
+    const service = makeService();
+
+    await service.executeTradingLoop();
+
+    expect(h.algoCalls).toHaveLength(1);
+    expect(h.executeTradeCalls).toHaveLength(0);
+  });
+
+  it('the same 8-lot book buys again once max_open_lots is raised', async () => {
+    seedMarket({ price: 82.5 });
+    seedOvernightLots();
+    h.config.risk.max_open_lots = 9;
+    h.makeAlgoOutput = (inputs: any) => buildAlgoOutput(inputs, { side: 'BUY', notional: 50 });
+    const service = makeService();
+
+    await service.executeTradingLoop();
+
+    expect(h.executeTradeCalls).toHaveLength(1);
+    expect(h.executeTradeCalls[0]!.side).toBe('BUY');
   });
 });

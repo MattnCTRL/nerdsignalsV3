@@ -1,0 +1,261 @@
+/**
+ * PositionManager lot-selection tests:
+ *  - getSellableLots: profit gate (cost basis + fees + min exit profit) and
+ *    highest-cost-first ordering
+ *  - getStopLossLots: stop threshold and deepest-loss-first ordering
+ *  - getCheapestOpenLotCost: min open/partial cost, null when flat
+ *  - reduceLots lot selection: 'cheapest-first' (default, historical) vs
+ *    'sellable-highest-cost-first' (only profit-gate-passing lots consumed)
+ *
+ * Uses a REAL in-memory better-sqlite3 database (real schema).
+ */
+
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import type Database from 'better-sqlite3';
+import { createTestDb } from './test-db.js';
+import { PositionManager } from '../../src/execution/position-manager.js';
+
+const dbHolder = vi.hoisted(() => ({ db: null as any }));
+
+vi.mock('../../src/lib/database.js', () => ({
+  getDatabase: () => {
+    if (!dbHolder.db) throw new Error('Test database not initialized');
+    return dbHolder.db;
+  },
+}));
+
+let db: Database.Database;
+let fillCounter = 0;
+
+/** Insert a BUY fill and its lot; returns the lot id. */
+function seedLot(opts: {
+  qty: number;
+  cost: number;
+  simulated?: number;
+  status?: 'OPEN' | 'PARTIAL' | 'CLOSED';
+  qtyRemaining?: number;
+}): number {
+  const { qty, cost } = opts;
+  const simulated = opts.simulated ?? 1;
+  const status = opts.status ?? 'OPEN';
+  const qtyRemaining = opts.qtyRemaining ?? (status === 'CLOSED' ? 0 : qty);
+  const ts = Date.now() - 10 * 60_000;
+
+  fillCounter += 1;
+  const fill = db
+    .prepare(
+      `INSERT INTO fills (signature, timestamp, side, base_qty, quote_qty, price, slot, fee, confirmed_at, simulated)
+       VALUES (?, ?, 'BUY', ?, ?, ?, 0, 0, ?, ?)`
+    )
+    .run(`SIG_PM_BUY_${fillCounter}`, ts, qty, qty * cost, cost, ts, simulated);
+
+  const lot = db
+    .prepare(
+      `INSERT INTO lots (opened_fill_id, opened_at, cost_basis, qty_original, qty_remaining, avg_cost_per_base, status, closed_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      fill.lastInsertRowid,
+      ts,
+      qty * cost,
+      qty,
+      qtyRemaining,
+      cost,
+      status,
+      status === 'CLOSED' ? ts : null
+    );
+
+  return lot.lastInsertRowid as number;
+}
+
+/** Insert a SELL fill; returns the fill id. */
+function seedSellFill(qty: number, price: number, simulated: number = 1): number {
+  fillCounter += 1;
+  const fill = db
+    .prepare(
+      `INSERT INTO fills (signature, timestamp, side, base_qty, quote_qty, price, slot, fee, confirmed_at, simulated)
+       VALUES (?, ?, 'SELL', ?, ?, ?, 0, 0, ?, ?)`
+    )
+    .run(`SIG_PM_SELL_${fillCounter}`, Date.now(), qty, qty * price, price, Date.now(), simulated);
+  return fill.lastInsertRowid as number;
+}
+
+function getLot(lotId: number): { qty_remaining: number; status: string } {
+  return db
+    .prepare('SELECT qty_remaining, status FROM lots WHERE id = ?')
+    .get(lotId) as { qty_remaining: number; status: string };
+}
+
+beforeEach(() => {
+  db = createTestDb();
+  dbHolder.db = db;
+  fillCounter = 0;
+});
+
+afterEach(() => {
+  dbHolder.db = null;
+  db.close();
+});
+
+describe('PositionManager.getSellableLots', () => {
+  it('returns only lots clearing cost basis + fees + min profit, highest cost first', () => {
+    const pm = new PositionManager(true);
+    seedLot({ qty: 1, cost: 100 });
+    seedLot({ qty: 1, cost: 101 });
+    seedLot({ qty: 1, cost: 102 });
+    seedLot({ qty: 1, cost: 103 });
+
+    // Gate: price >= cost * (1 + (0.15 + 0.05)/100) = cost * 1.002
+    // 102.5 clears 100/101/102 (102 * 1.002 = 102.204) but not 103 (103.206)
+    const sellable = pm.getSellableLots(102.5, 0.15, 0.05);
+
+    expect(sellable.map((l) => l.avg_cost_per_base)).toEqual([102, 101, 100]);
+  });
+
+  it('returns nothing when price is below every lot cost (overnight 82.6 vs 83.x)', () => {
+    const pm = new PositionManager(true);
+    seedLot({ qty: 1.2, cost: 83.0 });
+    seedLot({ qty: 1.2, cost: 83.2 });
+    seedLot({ qty: 1.2, cost: 83.4 });
+
+    expect(pm.getSellableLots(82.6, 0.15, 0.05)).toEqual([]);
+  });
+
+  it('excludes CLOSED lots and lots from the other simulation flag', () => {
+    const pm = new PositionManager(true);
+    const open = seedLot({ qty: 1, cost: 100 });
+    seedLot({ qty: 1, cost: 99, status: 'CLOSED' });
+    seedLot({ qty: 1, cost: 98, simulated: 0 });
+
+    const sellable = pm.getSellableLots(150, 0.15, 0.05);
+
+    expect(sellable.map((l) => l.id)).toEqual([open]);
+  });
+
+  it('includes PARTIAL lots', () => {
+    const pm = new PositionManager(true);
+    const partial = seedLot({ qty: 1, cost: 100, status: 'PARTIAL', qtyRemaining: 0.4 });
+
+    const sellable = pm.getSellableLots(150, 0.15, 0.05);
+
+    expect(sellable.map((l) => l.id)).toEqual([partial]);
+    expect(sellable[0]!.qty_remaining).toBeCloseTo(0.4, 9);
+  });
+});
+
+describe('PositionManager.getStopLossLots', () => {
+  it('returns only lots at least stopLossPct underwater, deepest loss first', () => {
+    const pm = new PositionManager(true);
+    seedLot({ qty: 1, cost: 100 });
+    seedLot({ qty: 1, cost: 103 });
+    seedLot({ qty: 1, cost: 105 });
+
+    // Trigger: price <= cost * (1 - 2/100). At 100.9: 103 * 0.98 = 100.94 and
+    // 105 * 0.98 = 102.9 trigger; 100 * 0.98 = 98 does not.
+    const stopLots = pm.getStopLossLots(100.9, 2.0);
+
+    expect(stopLots.map((l) => l.avg_cost_per_base)).toEqual([105, 103]);
+  });
+
+  it('returns nothing while every lot is within the stop', () => {
+    const pm = new PositionManager(true);
+    seedLot({ qty: 1.2, cost: 83.0 });
+    seedLot({ qty: 1.2, cost: 83.4 });
+
+    // 82.6 is < 1% below 83.4 — no stop at 2%
+    expect(pm.getStopLossLots(82.6, 2.0)).toEqual([]);
+  });
+
+  it('excludes CLOSED lots and lots from the other simulation flag', () => {
+    const pm = new PositionManager(true);
+    const deep = seedLot({ qty: 1, cost: 105 });
+    seedLot({ qty: 1, cost: 110, status: 'CLOSED' });
+    seedLot({ qty: 1, cost: 110, simulated: 0 });
+
+    expect(pm.getStopLossLots(90, 2.0).map((l) => l.id)).toEqual([deep]);
+  });
+});
+
+describe('PositionManager.getCheapestOpenLotCost', () => {
+  it('returns null when flat', () => {
+    const pm = new PositionManager(true);
+    expect(pm.getCheapestOpenLotCost()).toBeNull();
+  });
+
+  it('returns the minimum avg_cost_per_base across open and partial lots', () => {
+    const pm = new PositionManager(true);
+    seedLot({ qty: 1, cost: 84.1 });
+    seedLot({ qty: 1, cost: 82.31, status: 'PARTIAL', qtyRemaining: 0.5 });
+    seedLot({ qty: 1, cost: 80.0, status: 'CLOSED' }); // ignored
+    seedLot({ qty: 1, cost: 79.0, simulated: 0 }); // other mode — ignored
+
+    expect(pm.getCheapestOpenLotCost()).toBeCloseTo(82.31, 9);
+  });
+});
+
+describe('PositionManager.reduceLots lot selection', () => {
+  it('default (cheapest-first) consumes the lowest-cost lots — historical behavior', () => {
+    const pm = new PositionManager(true);
+    const cheap = seedLot({ qty: 1, cost: 100 });
+    const dear = seedLot({ qty: 1, cost: 102 });
+    const sellFill = seedSellFill(1.5, 105);
+
+    const realizations = pm.reduceLots(sellFill, 105);
+
+    expect(realizations.map((r) => r.lot_id)).toEqual([cheap, dear]);
+    expect(realizations[0]!.qty_sold).toBeCloseTo(1.0, 9);
+    expect(realizations[1]!.qty_sold).toBeCloseTo(0.5, 9);
+    expect(getLot(cheap).status).toBe('CLOSED');
+    expect(getLot(dear).status).toBe('PARTIAL');
+    expect(getLot(dear).qty_remaining).toBeCloseTo(0.5, 9);
+  });
+
+  it('sellable-highest-cost-first consumes ONLY profit-gate-passing lots, priciest first', () => {
+    const pm = new PositionManager(true);
+    const cheap = seedLot({ qty: 1, cost: 100 });
+    const mid = seedLot({ qty: 1, cost: 102 });
+    const underwater = seedLot({ qty: 1, cost: 104 }); // 104 * 1.002 > 103 — not sellable
+    const sellFill = seedSellFill(1.5, 103);
+
+    const realizations = pm.reduceLots(sellFill, 103, {
+      mode: 'sellable-highest-cost-first',
+      minExitProfitPct: 0.15,
+      feeAllowancePct: 0.05,
+    });
+
+    // Most expensive PROFITABLE lot first: 102 fully, then 100 partially
+    expect(realizations.map((r) => r.lot_id)).toEqual([mid, cheap]);
+    for (const r of realizations) {
+      expect(r.realized_pnl).toBeGreaterThan(0);
+    }
+    expect(getLot(mid).status).toBe('CLOSED');
+    expect(getLot(cheap).status).toBe('PARTIAL');
+    expect(getLot(cheap).qty_remaining).toBeCloseTo(0.5, 9);
+    // The underwater lot is untouched — never realized at a loss
+    expect(getLot(underwater).status).toBe('OPEN');
+    expect(getLot(underwater).qty_remaining).toBeCloseTo(1.0, 9);
+  });
+
+  it('sellable-highest-cost-first never dips into unprofitable lots on oversell', () => {
+    const pm = new PositionManager(true);
+    const profitable = seedLot({ qty: 1, cost: 100 });
+    const underwater = seedLot({ qty: 1, cost: 104 });
+    const sellFill = seedSellFill(1.5, 103); // 0.5 SOL more than is sellable
+
+    const realizations = pm.reduceLots(sellFill, 103, {
+      mode: 'sellable-highest-cost-first',
+      minExitProfitPct: 0.15,
+      feeAllowancePct: 0.05,
+    });
+
+    expect(realizations.map((r) => r.lot_id)).toEqual([profitable]);
+    expect(realizations[0]!.qty_sold).toBeCloseTo(1.0, 9);
+    expect(getLot(underwater).qty_remaining).toBeCloseTo(1.0, 9);
+
+    // The unmatched remainder is recorded loudly, exactly like an oversell
+    const events = db
+      .prepare("SELECT COUNT(*) AS n FROM events WHERE event_type = 'OVERSOLD_POSITION'")
+      .get() as { n: number };
+    expect(events.n).toBe(1);
+  });
+});

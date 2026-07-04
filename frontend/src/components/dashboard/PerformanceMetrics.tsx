@@ -96,7 +96,7 @@ export function PerformanceMetrics() {
       const response = await apiClient.get('/state');
       return response.data.data;
     },
-    refetchInterval: 10000,
+    refetchInterval: 30000,
     staleTime: 5000,
   });
 

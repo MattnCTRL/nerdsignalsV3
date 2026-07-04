@@ -67,7 +67,7 @@ export function MarketHeader() {
       const response = await apiClient.get('/market/latest');
       return response.data.data;
     },
-    refetchInterval: 15000,
+    refetchInterval: 30000,
     staleTime: 10000,
   });
 
@@ -77,7 +77,7 @@ export function MarketHeader() {
       const response = await apiClient.get('/state');
       return response.data.data;
     },
-    refetchInterval: 10000,
+    refetchInterval: 30000,
     staleTime: 5000,
   });
 

@@ -3,9 +3,11 @@
  * Displays completed transactions with sleek cyberpunk styling
  */
 
+import { useMemo } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { apiClient } from '@/api/client';
 import { useWSStore } from '@/stores/wsStore';
+import { RECENT_FILLS_QUERY_KEY } from '@/components/WebSocketManager';
 import { fillGrossPnl, fillNetPnl } from '@/utils/pnl';
 import { formatSignedUSD, pnlColorClass } from '@/utils/format';
 import type { Fill } from '@/types/api';
@@ -14,18 +16,36 @@ export function TransactionsTable() {
   // Get WebSocket data
   const wsFills = useWSStore((state) => state.recentFills);
 
-  // Initial fetch only (no polling)
-  const { data: initialFills, isLoading } = useQuery({
-    queryKey: ['fills', 'recent'],
+  // REST load on mount, scoped to the current sim/live mode by default and
+  // carrying per-fill realized P&L. WebSocket events (trade_executed /
+  // database_operation inserts on trade tables) invalidate this query; the
+  // interval is a safety net for missed events or a dropped socket.
+  const { data: queryFills, isLoading } = useQuery({
+    queryKey: RECENT_FILLS_QUERY_KEY,
     queryFn: async () => {
-      const response = await apiClient.get<{ success: boolean; data: Fill[] }>('/trades?limit=50');
+      const response = await apiClient.get<{ success: boolean; data: Fill[] }>(
+        '/trades/recent/latest',
+        { params: { limit: 50 } }
+      );
       return response.data.data;
     },
-    staleTime: Infinity,
+    staleTime: 5000,
+    refetchInterval: 30000,
   });
 
-  // Use WebSocket data if available
-  const fills = wsFills || initialFills;
+  // The query cache is the source of truth (WS fills are merged into it);
+  // fall back to the raw WS list only while the query has no data yet.
+  // Dedupe by fill id / signature so a WS push can never double a REST row.
+  const fills = useMemo(() => {
+    const source: Fill[] = queryFills ?? (Array.isArray(wsFills) ? wsFills : []);
+    const seen = new Set<string>();
+    return source.filter((fill) => {
+      const key = String(fill?.id ?? fill?.signature ?? '');
+      if (!key || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  }, [queryFills, wsFills]);
 
   const formatNumber = (value: number | null | undefined, decimals: number = 4) => {
     if (value == null || isNaN(value)) return '—';
@@ -69,7 +89,7 @@ export function TransactionsTable() {
             <div className="w-8 h-8 border-2 border-blue-500 border-t-transparent rounded-full animate-spin mx-auto mb-2" />
             Loading...
           </div>
-        ) : !fills || fills.length === 0 ? (
+        ) : fills.length === 0 ? (
           <div className="p-8 text-center text-gray-500">
             <div className="text-4xl mb-2 opacity-20">💱</div>
             <div className="text-sm">No transactions yet</div>

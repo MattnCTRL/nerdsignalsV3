@@ -27,8 +27,8 @@ export function useHealthStatus() {
   return useQuery({
     queryKey: ['state', 'health'],
     queryFn: () => stateAPI.getHealth(),
-    refetchInterval: 5000, // 5 seconds
-    staleTime: 2000,
+    refetchInterval: 15000,
+    staleTime: 5000,
   });
 }
 
@@ -46,7 +46,7 @@ export function useAlgorithmHistory(limit = 100) {
   return useQuery({
     queryKey: ['state', 'algorithm', limit],
     queryFn: () => stateAPI.getAlgorithmHistory(limit),
-    refetchInterval: 5000, // 5 seconds
+    refetchInterval: 15000,
     staleTime: 2000,
   });
 }
@@ -58,7 +58,7 @@ export function useLatestAlgorithmExecution() {
   return useQuery({
     queryKey: ['state', 'algorithm', 'latest'],
     queryFn: () => stateAPI.getLatestAlgorithmExecution(),
-    refetchInterval: 5000, // 5 seconds
+    refetchInterval: 15000,
     staleTime: 2000,
   });
 }
@@ -70,7 +70,7 @@ export function useSystemEvents(limit = 100) {
   return useQuery({
     queryKey: ['state', 'events', limit],
     queryFn: () => stateAPI.getEvents(limit),
-    refetchInterval: 5000, // 5 seconds
+    refetchInterval: 15000,
     staleTime: 2000,
   });
 }
@@ -82,7 +82,7 @@ export function useControlStatus() {
   return useQuery({
     queryKey: ['control', 'status'],
     queryFn: () => controlAPI.getStatus(),
-    refetchInterval: 3000, // 3 seconds
+    refetchInterval: 30000,
     staleTime: 1000,
   });
 }

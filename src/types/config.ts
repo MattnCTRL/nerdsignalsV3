@@ -106,6 +106,21 @@ export const RiskConfigSchema = z.object({
   max_exposure_usdc: z.number().positive(),
   emergency_stop_loss_pct: z.number().positive(),
   max_open_lots: z.number().int().positive(),
+  min_exit_profit_pct: z
+    .number()
+    .nonnegative()
+    .default(0.15)
+    .describe('Algorithm sells must clear cost basis + fees by at least this percent'),
+  stop_loss_pct: z
+    .number()
+    .positive()
+    .default(2.0)
+    .describe('Percent below lot cost that forces a stop-loss cut'),
+  entry_spacing_pct: z
+    .number()
+    .nonnegative()
+    .default(0.25)
+    .describe('Percent below the cheapest open lot cost required before adding another lot'),
   circuit_breakers: z.object({
     max_loss_per_hour_usdc: z.number().positive(),
     max_loss_per_day_usdc: z.number().positive(),

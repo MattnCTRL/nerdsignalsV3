@@ -28,7 +28,7 @@ import { estimateRoundTripCostPct } from '../algorithm/edge-gate.js';
 import { JupiterClient } from '../execution/jupiter-client.js';
 import { SolanaClient } from '../execution/solana-client.js';
 import { JITOClient } from '../execution/jito-client.js';
-import { PositionManager } from '../execution/position-manager.js';
+import { PositionManager, type LotSelection } from '../execution/position-manager.js';
 import { Trader } from '../execution/trader.js';
 import { type AlgorithmOutput } from '../types/algorithm.js';
 import { resolve } from 'path';
@@ -514,11 +514,14 @@ class TradingRunnerService {
    *  3. status gate (state.status === 'running' AND instance not paused)
    *  4. lots-vs-wallet reconciliation every N loops (halt on divergence)
    *  5. flatten mode (SELL bypassing the edge gate, subject to cooldown)
-   *  6. algorithm with cost context (edge gate)
-   *  7. risk checks (position/exposure limits + circuit breakers)
-   *  8. cooldown
-   *  9. execute AT MOST ONE order, notional clamped to [min, max]
-   * 10. update state with honest x from PositionManager
+   *  6. stop-loss step (cut the deepest-loss lot; the ONLY non-flatten path
+   *     allowed to sell at a loss)
+   *  7. algorithm with cost context (edge gate)
+   *  8. entry gates: BUY spacing/max-open-lots gate, SELL profit gate
+   *  9. risk checks (position/exposure limits + circuit breakers)
+   * 10. cooldown
+   * 11. execute AT MOST ONE order, notional clamped to [min, max]
+   * 12. update state with honest x from PositionManager
    */
   async executeTradingLoop(): Promise<void> {
     if (this.inFlight) {
@@ -613,7 +616,18 @@ class TradingRunnerService {
         return;
       }
 
-      // ── 6. Algorithm with cost context ────────────────────────────────────
+      // ── 6. Stop-loss step ─────────────────────────────────────────────────
+      // Cut the deepest-loss lot when any lot has fallen stop_loss_pct below
+      // its cost. Bypasses the edge gate and the profit gate (this and
+      // flatten are the ONLY paths allowed to sell at a loss) but respects
+      // the cooldown and the in-flight/pending gates above.
+      if (await this.runStopLossStep(marketState)) {
+        this.syncHonestPosition(marketState.price);
+        updateServiceHealth('trading_runner', 'healthy');
+        return;
+      }
+
+      // ── 7. Algorithm with cost context ────────────────────────────────────
       // Honest position from the PositionManager (lots), not stale state.json
       const positionSummary = this.positionManager.getPositionSummary(marketState.price);
       const position = positionSummary.totalQty;
@@ -662,7 +676,19 @@ class TradingRunnerService {
         );
       }
 
-      // ── 7. Risk checks (limits + circuit breakers) ────────────────────────
+      // ── 8. Entry gates ────────────────────────────────────────────────────
+      // BUY: entry spacing + max open lots (averaging down must be bounded
+      // and spaced). SELL: profit gate, applied during sizing below.
+      if (
+        order.side === 'BUY' &&
+        !this.checkEntryGates(marketState.price, positionSummary.openLots)
+      ) {
+        this.syncHonestPosition(marketState.price);
+        updateServiceHealth('trading_runner', 'healthy');
+        return;
+      }
+
+      // ── 9. Risk checks (limits + circuit breakers) ────────────────────────
       if (!(await this.checkRiskLimits(algorithmOutput, marketState.price, order.side))) {
         logger.warn('Risk limits exceeded, skipping execution');
         this.syncHonestPosition(marketState.price);
@@ -670,15 +696,16 @@ class TradingRunnerService {
         return;
       }
 
-      // ── 8. Cooldown ───────────────────────────────────────────────────────
+      // ── 10. Cooldown ──────────────────────────────────────────────────────
       if (!this.checkCooldown()) {
         this.syncHonestPosition(marketState.price);
         updateServiceHealth('trading_runner', 'healthy');
         return;
       }
 
-      // ── 9. Execute AT MOST ONE order (notional clamped to [min, max]) ─────
+      // ── 11. Execute AT MOST ONE order (notional clamped to [min, max]) ────
       let notionalUsdc = Math.min(order.notional_usdc, this.config.execution.max_trade_usdc);
+      let lotSelection: LotSelection | undefined;
 
       if (order.side === 'SELL') {
         // A SELL can never exceed the held position (going short is not
@@ -692,7 +719,34 @@ class TradingRunnerService {
           updateServiceHealth('trading_runner', 'healthy');
           return;
         }
-        notionalUsdc = Math.min(notionalUsdc, position * marketState.price);
+
+        // Profit gate: an algorithm SELL may only consume lots that clear
+        // their cost basis plus fees by min_exit_profit_pct, most expensive
+        // first. Size the order to the sellable inventory; skip entirely
+        // when nothing is sellable at a profit (a falling EMA must never
+        // trigger loss-locking sells — only the stop-loss step and flatten
+        // mode may sell at a loss).
+        const minExitProfitPct = this.config.risk.min_exit_profit_pct;
+        const feeAllowancePct = this.estimateFeeAllowancePct(marketState.price);
+        const sellableLots = this.positionManager.getSellableLots(
+          marketState.price,
+          minExitProfitPct,
+          feeAllowancePct
+        );
+
+        if (sellableLots.length === 0) {
+          logger.debug(
+            { price: marketState.price, minExitProfitPct, feeAllowancePct },
+            'Profit gate: no open lot is sellable at a profit, skipping SELL'
+          );
+          this.syncHonestPosition(marketState.price);
+          updateServiceHealth('trading_runner', 'healthy');
+          return;
+        }
+
+        const sellableQty = sellableLots.reduce((sum, lot) => sum + lot.qty_remaining, 0);
+        notionalUsdc = Math.min(notionalUsdc, sellableQty * marketState.price);
+        lotSelection = { mode: 'sellable-highest-cost-first', minExitProfitPct, feeAllowancePct };
       }
 
       if (notionalUsdc < this.config.execution.min_trade_usdc) {
@@ -713,6 +767,7 @@ class TradingRunnerService {
       const tradeResult = await this.trader.executeTrade({
         side: order.side,
         notionalUsdc,
+        lotSelection,
       });
 
       this.recordTradeOutcome(tradeResult.success);
@@ -731,7 +786,7 @@ class TradingRunnerService {
         'Trading iteration complete'
       );
 
-      // ── 10. Update state with honest x from PositionManager ──────────────
+      // ── 12. Update state with honest x from PositionManager ──────────────
       this.syncHonestPosition(marketState.price, {
         output: algorithmOutput,
         ordersExecuted: tradeResult.success ? 1 : 0,
@@ -988,6 +1043,135 @@ class TradingRunnerService {
     this.logEvent('FLATTEN_COMPLETE', 'INFO', 'Position flattened; flatten_mode cleared', {
       final_position_sol: finalPosition,
     });
+  }
+
+  /**
+   * Stop-loss step: when any open lot has fallen risk.stop_loss_pct below its
+   * cost basis, SELL the deepest-loss lot with notional
+   * min(lot remaining value, max_trade_usdc), bypassing the edge gate and the
+   * profit gate but respecting the cooldown. Residuals below min_trade_usdc
+   * are sold with bypassMinSize so a small underwater lot can still be cut.
+   *
+   * Returns true when the iteration was dedicated to stop-loss handling
+   * (lots exist below the stop), whether or not a sell executed — the
+   * algorithm must not add exposure while lots are being cut.
+   */
+  private async runStopLossStep(marketState: MarketState): Promise<boolean> {
+    const stopLossPct = this.config.risk.stop_loss_pct;
+    const stopLossLots = this.positionManager.getStopLossLots(marketState.price, stopLossPct);
+
+    if (stopLossLots.length === 0) {
+      return false;
+    }
+
+    const lot = stopLossLots[0]!; // deepest loss first
+
+    if (!this.checkCooldown()) {
+      return true;
+    }
+
+    const lotValueUsdc = lot.qty_remaining * marketState.price;
+    const notionalUsdc = Math.min(lotValueUsdc, this.config.execution.max_trade_usdc);
+
+    logger.warn(
+      {
+        lotId: lot.id,
+        lotCostPerBase: lot.avg_cost_per_base,
+        price: marketState.price,
+        stopLossPct,
+        lotsBelowStop: stopLossLots.length,
+        notionalUsdc: notionalUsdc.toFixed(2),
+      },
+      'Stop-loss: cutting deepest-loss lot'
+    );
+
+    const result = await this.trader.executeTrade({
+      side: 'SELL',
+      notionalUsdc,
+      bypassMinSize: notionalUsdc < this.config.execution.min_trade_usdc,
+    });
+
+    this.recordTradeOutcome(result.success);
+
+    if (!result.success) {
+      logger.warn(
+        { error: result.error, pending: (result as { pending?: boolean }).pending === true },
+        'Stop-loss: sell did not complete'
+      );
+      return true;
+    }
+
+    const pnl = (result.executedPrice - lot.avg_cost_per_base) * result.executedQty;
+    const message =
+      `Stop-loss exit: lot ${lot.id} (cost ${lot.avg_cost_per_base.toFixed(4)}) ` +
+      `cut at ${marketState.price.toFixed(4)} (pnl ${pnl.toFixed(2)} USDC)`;
+    this.logEvent('STOP_LOSS_EXIT', 'WARN', message, {
+      lot_id: lot.id,
+      lot_cost_per_base: lot.avg_cost_per_base,
+      price: marketState.price,
+      qty_sold: result.executedQty,
+      notional_usdc: notionalUsdc,
+      pnl,
+      stop_loss_pct: stopLossPct,
+    });
+
+    return true;
+  }
+
+  /**
+   * Entry gates for algorithm BUYs. An additional lot may only be opened when
+   * the open-lot count is below risk.max_open_lots AND the price sits at
+   * least risk.entry_spacing_pct below the CHEAPEST open lot's cost basis
+   * (unbounded averaging down is what stacks up underwater lots). The first
+   * lot (flat book) is always allowed. Returns false — with a debug log
+   * naming the binding constraint — when the BUY must be skipped.
+   */
+  private checkEntryGates(price: number, openLotCount: number): boolean {
+    const maxOpenLots = this.config.risk.max_open_lots;
+    if (openLotCount >= maxOpenLots) {
+      logger.debug(
+        { openLotCount, maxOpenLots },
+        'Entry gate: max_open_lots reached, skipping BUY'
+      );
+      return false;
+    }
+
+    const cheapestCost = this.positionManager.getCheapestOpenLotCost();
+    if (cheapestCost === null) {
+      return true; // flat — the first lot needs no spacing
+    }
+
+    const entrySpacingPct = this.config.risk.entry_spacing_pct;
+    const maxEntryPrice = cheapestCost * (1 - entrySpacingPct / 100);
+    if (price > maxEntryPrice) {
+      logger.debug(
+        { price, cheapestOpenLotCost: cheapestCost, maxEntryPrice, entrySpacingPct },
+        'Entry gate: entry_spacing_pct below cheapest open lot not met, skipping BUY'
+      );
+      return false;
+    }
+
+    return true;
+  }
+
+  /**
+   * Fee allowance (percent of notional) for the SELL profit gate: two fills'
+   * worth of per-transaction fees, using the same fee math as the edge gate
+   * (estimateRoundTripCostPct). min_trade_usdc is used as the notional — the
+   * smallest executable trade carries the highest per-unit fixed fees, so
+   * the gate can only be stricter than the trade it approves.
+   */
+  private estimateFeeAllowancePct(price: number): number {
+    if (!Number.isFinite(price) || price <= 0) {
+      return Infinity; // fail closed: an unusable price makes nothing sellable
+    }
+
+    const feeLamportsPerTx = this.config.execution.priority_fee_lamports + BASE_TX_FEE_LAMPORTS;
+    const tipLamports =
+      !this.simulationMode && this.config.jito.enabled ? this.config.jito.tip_lamports_min : 0;
+
+    const feeUsdPerTx = ((feeLamportsPerTx + tipLamports) / 1e9) * price;
+    return ((2 * feeUsdPerTx) / this.config.execution.min_trade_usdc) * 100;
   }
 
   /**

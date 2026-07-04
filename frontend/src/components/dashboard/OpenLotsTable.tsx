@@ -6,6 +6,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { apiClient } from '@/api/client';
 import { useWSStore } from '@/stores/wsStore';
+import { OPEN_LOTS_QUERY_KEY } from '@/components/WebSocketManager';
 
 interface Lot {
   id: number;
@@ -16,6 +17,10 @@ interface Lot {
   avgCostPerBase: number;
   openedAt: number;
   status: string;
+  /** Server-computed mark-to-market, present on /positions/lots responses */
+  currentPrice?: number;
+  unrealizedPnl?: number;
+  unrealizedPnlPct?: number;
 }
 
 export function OpenLotsTable() {
@@ -23,14 +28,17 @@ export function OpenLotsTable() {
   const wsLots = useWSStore((state) => state.openLots);
   const wsMarketData = useWSStore((state) => state.latestMarketData);
 
-  // Initial fetch only (no polling)
-  const { data: initialLots, isLoading } = useQuery({
-    queryKey: ['lots', 'open'],
+  // REST load on mount; WebSocket events (trade_executed / database_operation
+  // inserts on trade tables) invalidate this query, and the interval is a
+  // safety net for missed events or a dropped socket.
+  const { data: queryLots, isLoading } = useQuery({
+    queryKey: OPEN_LOTS_QUERY_KEY,
     queryFn: async () => {
       const response = await apiClient.get<{ success: boolean; data: Lot[] }>('/positions/lots');
       return response.data.data;
     },
-    staleTime: Infinity,
+    staleTime: 5000,
+    refetchInterval: 30000,
   });
 
   const { data: initialMarketData } = useQuery({
@@ -42,8 +50,9 @@ export function OpenLotsTable() {
     staleTime: Infinity,
   });
 
-  // Use WebSocket data if available
-  const lots = wsLots || initialLots;
+  // The query cache is the source of truth (WS pushes are merged into it);
+  // fall back to the raw WS snapshot only while the query has no data yet.
+  const lots: Lot[] | undefined = queryLots ?? (Array.isArray(wsLots) ? wsLots : undefined);
   const marketData = wsMarketData || initialMarketData;
 
   // Both the WebSocket quote_update payload and REST /market/latest carry the
@@ -95,10 +104,17 @@ export function OpenLotsTable() {
               <tbody className="divide-y divide-gray-800/50">
                 {lots.map((lot) => {
                   const avgCost = lot.avgCostPerBase ?? 0;
+                  const qty = lot.qtyRemaining ?? 0;
+                  // Prefer live-price mark; fall back to the server-computed
+                  // values delivered with /positions/lots.
+                  const pnlUsd =
+                    currentPrice != null && avgCost > 0
+                      ? qty * (currentPrice - avgCost)
+                      : (lot.unrealizedPnl ?? null);
                   const pnlPct =
                     currentPrice != null && avgCost > 0
                       ? ((currentPrice - avgCost) / avgCost) * 100
-                      : null;
+                      : (lot.unrealizedPnlPct ?? null);
 
                   return (
                     <tr key={lot.id} className="hover:bg-blue-500/5 transition-colors">
@@ -122,17 +138,26 @@ export function OpenLotsTable() {
                       <td className="px-2 py-2 text-right">
                         <div
                           className={`font-mono font-semibold text-[11px] ${
-                            pnlPct == null
+                            pnlUsd == null
                               ? 'text-gray-500'
-                              : pnlPct >= 0
+                              : pnlUsd >= 0
                                 ? 'text-green-400'
                                 : 'text-red-400'
                           }`}
                         >
-                          {pnlPct == null
+                          {pnlUsd == null
                             ? '—'
-                            : `${pnlPct >= 0 ? '+' : ''}${formatNumber(pnlPct, 1)}%`}
+                            : `${pnlUsd >= 0 ? '+' : '-'}$${formatNumber(Math.abs(pnlUsd), 2)}`}
                         </div>
+                        {pnlPct != null && (
+                          <div
+                            className={`font-mono text-[10px] ${
+                              pnlPct >= 0 ? 'text-green-400/60' : 'text-red-400/60'
+                            }`}
+                          >
+                            {`${pnlPct >= 0 ? '+' : ''}${formatNumber(pnlPct, 1)}%`}
+                          </div>
+                        )}
                       </td>
                     </tr>
                   );

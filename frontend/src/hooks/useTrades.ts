@@ -25,8 +25,8 @@ export function useTradesSummary() {
   return useQuery({
     queryKey: ['trades', 'summary'],
     queryFn: () => tradesAPI.getSummary(),
-    refetchInterval: 10000,
-    staleTime: 5000,
+    refetchInterval: 30000,
+    staleTime: 10000,
   });
 }
 
@@ -59,7 +59,7 @@ export function useRecentTrades(limit = 10) {
   return useQuery({
     queryKey: ['trades', 'recent', limit],
     queryFn: () => tradesAPI.getRecent(limit),
-    refetchInterval: 5000,
-    staleTime: 2500,
+    refetchInterval: 30000,
+    staleTime: 10000,
   });
 }
