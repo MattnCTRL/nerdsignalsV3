@@ -25,12 +25,14 @@ invariants. In short, `src/launcher.ts` supervises the services:
   services over the quote history
 - **wallet-balance-tracker** — tracks on-chain balances
 - **api-server** — REST + WebSocket API **with the embedded trading engine**
-  (`TradingRunnerService`); exactly one engine exists at runtime, by design
+  (`TradingRunnerService`); exactly one engine exists at runtime, by design.
+  It also serves the built dashboard, so one `npm run launch` brings up the
+  whole system on one port.
 
 State is split between SQLite (`data/trades.db` — quotes, indicators, fills,
 lots, realizations, pending transactions, events) and `state/state.json`
-(system status, position target, flatten mode). The React dashboard
-(`frontend/`) proxies `/api` and `/ws` to the API server.
+(system status, position target, flatten mode, latched halts). The React
+dashboard (`frontend/`) proxies `/api` and `/ws` to the API server.
 
 ## Safety model
 
@@ -38,13 +40,24 @@ lots, realizations, pending transactions, events) and `state/state.json`
   config; the sim path models spread, slippage, and per-transaction fees, so
   simulated PnL is net of costs, just like live.
 - **Chain-truth fills.** Live fills are recorded only from the confirmed
-  transaction's actual balance deltas (quantities, price, base + priority +
-  Jito tip fees) — never from the quote.
+  transaction's actual balance deltas (quantities, price, base + priority
+  fees) — never from the quote.
 - **Pending-transaction ledger, no resubmits.** Every submission is recorded
   before it is sent. If confirmation times out, the transaction stays in
   `pending_transactions` and all new trading is blocked until it is resolved
   as confirmed, failed, or expired against the chain. Ambiguity is never
   answered with a retry.
+- **Profit-gated exits.** Algorithm SELLs only consume lots whose sale clears
+  cost basis plus fees by at least `risk.min_exit_profit_pct`, most expensive
+  lot first. When no lot is sellable at a profit, the engine does not sell —
+  a falling moving average can never trigger loss-locking sells.
+- **Per-lot stop-loss.** When a lot falls `risk.stop_loss_pct` below its cost
+  basis, the deepest-loss lot is cut first, logged as a `STOP_LOSS_EXIT`
+  event. The stop-loss and an operator-initiated flatten are the only paths
+  allowed to sell at a loss.
+- **Bounded averaging down.** A BUY that adds to an existing position
+  requires the price to sit at least `risk.entry_spacing_pct` below the
+  cheapest open lot's cost, and open lots are capped at `risk.max_open_lots`.
 - **Edge gate.** Algorithm orders execute only when the deviation from the EMA
   exceeds the estimated round-trip cost (spread + impact + fees) times a
   configurable multiple.
@@ -53,7 +66,7 @@ lots, realizations, pending transactions, events) and `state/state.json`
 - **Reconciliation with latched halts.** The engine periodically checks its
   lot accounting against the real wallet (or the simulated wallet in sim
   mode); divergence beyond tolerance pauses trading and stays paused until an
-  operator intervenes.
+  operator explicitly acknowledges the halt.
 - **Circuit breakers.** Hourly/daily realized-loss limits (net of fees) and
   minimum-balance floors stop trading before losses compound.
 - **Fail closed.** Stale market data skips the loop; a failed price fetch
@@ -88,7 +101,8 @@ Open `http://localhost:3000` — the dashboard is served there, and the API is
 under `/api` on the same port (`GET /health` for a quick check). The example
 config starts in simulation mode with 10 SOL / 10,000 USDC of paper balances.
 Trading does not start until you press Start Trading in the dashboard (or
-`POST /api/control/start-trading`).
+`POST /api/control/start-trading`). Logs stream to the console and to a JSON
+file at `data/logs/services.log`.
 
 For frontend development with hot reload, run the Vite dev server in a second
 terminal instead of building:
@@ -99,6 +113,17 @@ cd frontend && npm run dev   # http://localhost:5173, proxies /api and /ws
 
 Use `npm run launch:dev` instead of `npm run launch` for watch-mode restarts
 during development.
+
+## Dashboard
+
+The dashboard is a single operations screen: a live market header, a control
+sidebar (start/pause, flatten, simulation settings and reset), a performance
+strip (net realized P&L, today's net, unrealized P&L, fees paid, trades in
+the last 24 hours), a full-width price chart whose y-axis hugs the observed
+range so small moves stay visible, and side-by-side recent-transactions and
+open-lots panels. The Trades page lists every fill with per-trade realized
+P&L (gross and net of fees) under a matching summary strip. All numbers are
+mode-aware: in simulation, balances and P&L come from the simulated ledger.
 
 ## Configuration reference
 
@@ -111,18 +136,25 @@ start). Sections:
 | `algorithm` | Signal weights, transformation and intensity parameters, cascading rate/size (`F_max` caps notional flow), and the `edge_gate` (min edge multiple, fallback cost in bps) |
 | `strategy` | Indicator windows: EMA, volatility, RSI, momentum |
 | `execution` | Loop interval, `min_trade_usdc`/`max_trade_usdc`, slippage cap, priority fee, confirmation settings, `cooldown_seconds`, `max_orders_per_loop`, `max_trades_per_hour` |
-| `risk` | `max_position_sol`, `max_exposure_usdc`, emergency stop-loss, max open lots, `circuit_breakers` (hourly/daily loss, min balances), `reconciliation` (interval, tolerance, halt on divergence) |
+| `risk` | `max_position_sol`, `max_exposure_usdc`, `max_open_lots`, exit/entry discipline (`min_exit_profit_pct`, `stop_loss_pct`, `entry_spacing_pct`), `circuit_breakers` (hourly/daily loss, min balances), `reconciliation` (interval, tolerance, halt on divergence) |
 | `rpc` | Solana RPC endpoints (primary + fallbacks), commitment, timeouts, rate limits |
 | `jupiter` | Swap API URL, timeouts, quote settings (set `JUPITER_API_KEY` in `.env` to use the authenticated host) |
-| `jito` | Optional Jito bundle submission for MEV protection (tips, endpoints, fallback to RPC) |
+| `jito` | Jito bundle settings; must stay `enabled: false` for live trading — the live path refuses to start with it enabled |
 | `wallet` | Keypair path (default `./secrets/wallet.json`) and optional public key |
 | `database` | SQLite path, WAL mode, retention windows |
-| `logging` | pino log levels globally and per service, file logging |
+| `logging` | pino log levels globally and per service; pretty console output plus a JSON file sink at `data/logs/services.log` |
 | `monitoring` | Metrics and health-check intervals |
 | `api` | Host/port, CORS origins, rate limiting, WebSocket ping |
-| `services` | Enable/disable and pace the market-data services; trading runner auto-start |
+| `services` | Enable/disable and pace the market-data services; `trading_runner.enabled` gates the trading loop (`auto_start` applies only to the standalone runner entry point) |
 | `simulation` | Simulation on/off, starting balances, slippage model, failure injection |
 | `notifications` | Discord webhook for trade/error/daily-summary notifications |
+
+The risk defaults worth knowing: `min_exit_profit_pct` 0.15 (algorithm sells
+must clear cost basis + fees by 0.15%), `stop_loss_pct` 2.0 (a lot 2% under
+water is cut), `entry_spacing_pct` 0.25 (each additional lot must be bought
+at least 0.25% below the cheapest open lot). The shipped example values are
+sized for a small paper account — 10 SOL / 10,000 USDC simulated balances and
+20–100 USDC trades — scale them deliberately.
 
 Environment variables (API keys and optional service tuning) are documented
 inline in [.env.example](.env.example).
@@ -140,10 +172,12 @@ Live trading is deliberately a multi-step opt-in. Before flipping the switch:
 3. **Use a paid RPC endpoint** (e.g. Helius) in `rpc.primary_endpoint`; public
    RPCs are too rate-limited for transaction polling.
 4. **Review the limits** in `execution` and `risk` — the shipped values
-   (trades of 20–100 USDC, max 20 SOL position, 2,000 USDC exposure) are
-   intentionally small-scale. Start there or lower.
+   (trades of 20–100 USDC, max 20 SOL position, 2,000 USDC exposure, 2%
+   per-lot stop-loss) are intentionally small-scale. Start there or lower.
 5. **Set `simulation.enabled: false`** in `config/config.json` and restart.
-   Startup fails if the wallet cannot be loaded.
+   Startup fails closed if the wallet cannot be loaded, if the RPC endpoint
+   is not mainnet, or if `jito.enabled` is true (Jito submission is not
+   supported on the live path).
 6. **Watch the first trades.** Check `pending_transactions` resolution, fills
    vs. chain reality, and reconciliation events in the dashboard. The engine
    halts itself on divergence; investigate before resuming.
@@ -153,11 +187,22 @@ Live trading is deliberately a multi-step opt-in. Before flipping the switch:
 REST under `/api/*` on port 3000, WebSocket at `/ws`:
 
 - `/api/market` — quotes, indicators, market snapshots
-- `/api/positions` — open lots, position summary, realized/unrealized PnL
-- `/api/trades` — fills and trade history
-- `/api/state` — system state, health, algorithm executions, events
+- `/api/positions` — open lots, position summary, performance metrics
+- `/api/trades` — fills and trade history; SELL fills carry per-fill realized
+  P&L, gross and net of allocated fees. `/api/trades/summary` reports gross
+  and net realized P&L, total fees, today's net, the 24-hour trade count, win
+  rate (on net P&L), and unrealized P&L on the open position
+- `/api/state` — system state, health, algorithm executions, events. The
+  state includes `effective_balances`: the simulated wallet in simulation
+  mode, the live wallet otherwise, honestly labeled with its source
 - `/api/control` — pause/resume/start-trading, `stop` (flatten position),
-  set-target, simulation controls, settings profiles
+  set-target, simulation controls, settings profiles.
+  `POST /api/control/simulation/reset-balances` resets the paper balances and
+  by default purges the entire simulated trade history so statistics restart
+  from zero (`purge_history: false` keeps history and only closes lots).
+  While a halt is latched or a flatten unwind is active, `start-trading` and
+  `resume` respond 409 until the request explicitly passes
+  `acknowledge_halt: true` / `clear_flatten: true`
 - `/api/config` — read/update runtime configuration
 - `/api/wallet` — balances and wallet info
 - `/api/errors`, `/api/audit`, `/api/supervisor`, `/api/database` —
@@ -169,7 +214,7 @@ dashboard.
 ## Development
 
 ```bash
-npm test               # vitest suites (tests/algorithm, tests/execution, tests/services)
+npm test               # vitest suites (tests/algorithm, tests/api, tests/execution, tests/launcher, tests/services)
 npm run test:watch     # watch mode
 npm run test:coverage  # with coverage
 npm run typecheck      # tsc --noEmit
