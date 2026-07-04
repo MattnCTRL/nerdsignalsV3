@@ -29,10 +29,21 @@ export function PriceChart() {
     return historyData.quotes
       .map((quote: any) => ({
         time: format(new Date(quote.timestamp), 'HH:mm:ss'),
+        timestamp: Number(quote.timestamp) || 0,
         price: Number(quote.priceMid) || 0,
       }))
       .filter((d: any) => d.price > 0);
   }, [historyData]);
+
+  // Human-readable span of the plotted window (e.g. "1h 42m")
+  const windowLabel = React.useMemo(() => {
+    if (chartData.length < 2) return null;
+    const spanMs = chartData[chartData.length - 1].timestamp - chartData[0].timestamp;
+    const totalMinutes = Math.max(1, Math.round(spanMs / 60000));
+    const hours = Math.floor(totalMinutes / 60);
+    const minutes = totalMinutes % 60;
+    return hours > 0 ? `${hours}h ${minutes}m` : `${minutes}m`;
+  }, [chartData]);
 
   if (isLoading || chartData.length === 0) {
     return (
@@ -52,9 +63,14 @@ export function PriceChart() {
   return (
     <div className="h-full w-full relative">
       <div className="absolute top-4 left-4 z-10 flex gap-4">
-        <div className="px-4 py-2 rounded-lg bg-gray-900/80 backdrop-blur-xl border border-blue-500/30">
+        <div
+          className="px-4 py-2 rounded-lg bg-gray-900/80 backdrop-blur-xl border border-blue-500/30"
+          title={`${chartData.length} price samples`}
+        >
           <div className="text-xs text-gray-400">SOL/USDC</div>
-          <div className="text-lg font-bold text-blue-400">{chartData.length} pts</div>
+          <div className="text-lg font-bold text-blue-400">
+            {windowLabel ? `last ${windowLabel}` : `${chartData.length} pts`}
+          </div>
         </div>
         {currentPrice > 0 && (
           <div className="px-4 py-2 rounded-lg bg-gray-900/80 backdrop-blur-xl border border-green-500/30">
