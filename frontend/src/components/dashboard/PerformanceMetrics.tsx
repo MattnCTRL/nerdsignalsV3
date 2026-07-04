@@ -191,10 +191,13 @@ export function PerformanceMetrics() {
       icon: ClockIcon,
     },
     {
-      label: 'ORDERS EXECUTED',
-      value: ordersExecuted == null ? '—' : String(ordersExecuted),
+      label: 'TRADES (24H)',
+      value:
+        tradesSummary?.tradeCount24h == null ? '—' : String(tradesSummary.tradeCount24h),
+      subline:
+        ordersExecuted != null ? `last cycle: ${ordersExecuted}` : undefined,
       color: 'cyan',
-      title: 'Orders executed in the last engine cycle',
+      title: 'Fills in the last 24 hours (current mode)',
       icon: ArrowTrendingUpIcon,
     },
   ];
