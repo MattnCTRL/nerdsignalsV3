@@ -208,12 +208,15 @@ class TransactionHistoryIngestor {
         if (transactions.length >= 30) {
           break;
         }
-
-        // Rate limiting - wait 100ms between requests
-        await new Promise(resolve => setTimeout(resolve, 100));
       } catch (error) {
         logger.warn({ error, signature: sig.signature }, 'Error fetching transaction');
         continue;
+      } finally {
+        // Throttle EVERY iteration (success AND error path). The previous
+        // 100ms sleep sat on the success path only, so an error-heavy run
+        // `continue`d past it and could burst getParsedTransaction past the
+        // Helius rate cap. 250ms => <=4 req/s regardless of outcome.
+        await new Promise((resolve) => setTimeout(resolve, 250));
       }
     }
 

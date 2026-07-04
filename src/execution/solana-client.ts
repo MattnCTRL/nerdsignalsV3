@@ -342,7 +342,12 @@ export class SolanaClient {
       const startTime = Date.now();
       const timeoutMs = timeoutSeconds * 1000;
 
-      // Poll for confirmation
+      // Poll for confirmation.
+      // This poll deliberately uses the raw connection rather than
+      // executeWithFallback: the 1s sleep below self-throttles it to <=1 req/s
+      // (never a rate-limit threat), and routing it through the limiter would
+      // let a transient rate-limit exhaustion THROW and abort a confirmation
+      // mid-flight — unacceptable on the money-critical confirmation path.
       while (Date.now() - startTime < timeoutMs) {
         const status = await this.connection.getSignatureStatus(signature);
 
@@ -408,19 +413,18 @@ export class SolanaClient {
   }
 
   /**
-   * Get transaction details
+   * Get transaction details. Routed through the rate limiter + endpoint
+   * fallback so fill-parse / pending-resolution reads count against the RPS
+   * budget instead of hitting the raw connection ungoverned.
    */
   async getTransaction(signature: string): Promise<any> {
-    try {
-      const tx = await this.connection.getTransaction(signature, {
-        maxSupportedTransactionVersion: 0,
-      });
-
-      return tx;
-    } catch (error) {
-      logger.error({ error, signature }, 'Failed to get transaction');
-      throw error;
-    }
+    return this.executeWithFallback(
+      () =>
+        this.connection.getTransaction(signature, {
+          maxSupportedTransactionVersion: 0,
+        }),
+      'getTransaction'
+    );
   }
 
   /**
@@ -502,19 +506,17 @@ export class SolanaClient {
   async simulateTransaction(
     transaction: Transaction | VersionedTransaction
   ): Promise<{ success: boolean; logs: string[] | null; error: string | null }> {
-    try {
-      const result = transaction instanceof VersionedTransaction
-        ? await this.connection.simulateTransaction(transaction)
-        : await this.connection.simulateTransaction(transaction);
+    return this.executeWithFallback(async () => {
+      const result =
+        transaction instanceof VersionedTransaction
+          ? await this.connection.simulateTransaction(transaction)
+          : await this.connection.simulateTransaction(transaction);
 
       return {
         success: result.value.err === null,
         logs: result.value.logs,
         error: result.value.err ? JSON.stringify(result.value.err) : null,
       };
-    } catch (error) {
-      logger.error({ error }, 'Failed to simulate transaction');
-      throw error;
-    }
+    }, 'simulateTransaction');
   }
 }

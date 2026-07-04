@@ -96,8 +96,8 @@
     "timeout_ms": 30000,
     "max_retries": 3,
     "rate_limits": {
-      "requests_per_second": 50,
-      "burst_size": 10,
+      "requests_per_second": 3,
+      "burst_size": 3,
       "tx_requests_per_second": 0.2
     }
   },
