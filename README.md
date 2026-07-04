@@ -80,22 +80,37 @@ Requires Node.js 20+ and npm 10+.
 ```bash
 git clone <this-repo> && cd nerdsignalsV3
 npm install
+cd frontend && npm install && cd ..
 
-# Configuration (both files are gitignored)
+# Guided first-run setup — walks you through the RPC endpoint, the trading
+# wallet (generate a fresh one or paste your own), optional Jupiter/Discord
+# keys, and builds the dashboard. Every key is validated live before it is
+# saved, and it defaults to simulation mode.
+npm run setup
+
+# Start everything: price ingestion, indicators, API + trading engine +
+# dashboard. The SQLite database is created from schema/ on first launch.
+npm run launch
+```
+
+<details>
+<summary>Prefer to configure by hand?</summary>
+
+```bash
+# Both files are gitignored — real keys stay local.
 cp config/config.example.json config/config.json
 cp .env.example .env
 # Edit config/config.json: set rpc.primary_endpoint to your RPC URL.
 # Edit .env: fill in the keys you use (all optional in simulation mode).
+# Place your wallet keypair at secrets/wallet.json.
 
-# Create the SQLite database from schema/database.sql
-npm run db:init
-
-# Build the dashboard once (served by the API server)
-cd frontend && npm install && npm run build && cd ..
-
-# Start everything: price ingestion, indicators, API + trading engine + dashboard
-npm run launch
+npm run db:init                          # create the SQLite database
+cd frontend && npm run build && cd ..    # build the dashboard
 ```
+
+You can also change any of this later from the dashboard's **Settings** page,
+which edits the same files (with live validation) without a restart.
+</details>
 
 Open `http://localhost:3000` — the dashboard is served there, and the API is
 under `/api` on the same port (`GET /health` for a quick check). The example

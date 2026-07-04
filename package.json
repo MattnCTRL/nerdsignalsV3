@@ -21,6 +21,7 @@
     "dev:runner": "tsx watch src/services/trading-runner.ts",
     "dev:api": "tsx watch src/api/server.ts",
     "dev:full": "./dev-launcher.sh",
+    "setup": "tsx src/setup.ts",
     "launch": "tsx src/launcher.ts",
     "launch:dev": "tsx watch src/launcher.ts",
     "start": "node dist/index.js",
