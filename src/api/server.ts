@@ -25,6 +25,7 @@ import { createMarketRouter } from './routes/market.js';
 import { createPositionsRouter } from './routes/positions.js';
 import { createTradesRouter } from './routes/trades.js';
 import { createConfigRouter } from './routes/config.js';
+import { createSettingsRouter, setSettingsTradingServiceInstance } from './routes/settings.js';
 import { createControlRouter } from './routes/control.js';
 import { createStateRouter } from './routes/state.js';
 import { createWalletRouter } from './routes/wallet.js';
@@ -188,6 +189,7 @@ function initializeApp(): Express {
   app.use('/api/positions', createPositionsRouter());
   app.use('/api/trades', createTradesRouter());
   app.use('/api/config', createConfigRouter());
+  app.use('/api/settings', createSettingsRouter());
   app.use('/api/control', createControlRouter());
   app.use('/api/state', createStateRouter());
   app.use('/api/wallet', createWalletRouter());
@@ -238,6 +240,7 @@ async function start(): Promise<void> {
     tradingService = new TradingRunnerService();
     setTradingServiceInstance(tradingService);
     setConfigTradingServiceInstance(tradingService);
+    setSettingsTradingServiceInstance(tradingService);
     logger.info('Trading Runner Service initialized and registered with API');
 
     // Initialize Express app

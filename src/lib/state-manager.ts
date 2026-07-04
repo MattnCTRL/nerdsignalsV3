@@ -351,6 +351,33 @@ export function updateSystemStatus(status: SystemState['status']): void {
 }
 
 /**
+ * Read the settings version directly from disk, bypassing the per-process
+ * cache. Long-running services in OTHER processes call this each loop to see
+ * whether the api-server has changed infrastructure settings — getState()
+ * would return their own stale cache and never observe the bump.
+ */
+export function readSettingsVersionFromDisk(): number {
+  try {
+    const raw = readFileSync(statePath, 'utf-8');
+    const parsed = JSON.parse(raw) as { settings_version?: number };
+    return typeof parsed.settings_version === 'number' ? parsed.settings_version : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Advance the settings version (fresh-read + 1) and persist it. Called by the
+ * Settings API after any credential change so every service reloads on its
+ * next loop. Returns the new version.
+ */
+export function bumpSettingsVersion(): number {
+  const next = readSettingsVersionFromDisk() + 1;
+  updateState({ settings_version: next });
+  return next;
+}
+
+/**
  * Get flatten mode (true = runner should unwind position, bypassing edge gate)
  */
 export function getFlattenMode(): boolean {

@@ -9,6 +9,7 @@ import { Layout } from '@/components/layout/Layout';
 import { Dashboard } from '@/pages/Dashboard';
 import { Trades } from '@/pages/Trades';
 import { Configuration } from '@/pages/Configuration';
+import { Settings } from '@/pages/Settings';
 import { System } from '@/pages/System';
 import { Database } from '@/pages/Database';
 import { ErrorBoundary } from '@/components/common/ErrorBoundary';
@@ -44,6 +45,7 @@ function AppContent() {
           <Route path="/" element={<Dashboard />} />
           <Route path="/trades" element={<Trades />} />
           <Route path="/configuration" element={<Configuration />} />
+          <Route path="/settings" element={<Settings />} />
           <Route path="/system" element={<System />} />
           <Route path="/database" element={<Database />} />
         </Routes>

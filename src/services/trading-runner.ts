@@ -461,6 +461,43 @@ class TradingRunnerService {
   }
 
   /**
+   * Rebuild the live connection layer after an infrastructure settings change
+   * (RPC/Helius endpoint, Jupiter key, wallet keypair), called by the Settings
+   * API. Unlike applyConfig, this also replaces the SolanaClient — its
+   * Connection is created once in the constructor and is NOT touched by
+   * rebuildExecutionStack — and reloads the wallet keypair, then rebuilds the
+   * Jupiter client + trader (which re-reads JUPITER_API_KEY from the updated
+   * env).
+   *
+   * Safe to call while the loop runs: an in-flight iteration retains its own
+   * references and finishes on the old clients; the swap only affects the next
+   * loop.
+   */
+  reloadConnections(): void {
+    this.config = loadConfig();
+    this.simulationMode = this.config.simulation?.enabled || false;
+
+    this.solanaClient = new SolanaClient(this.config.rpc);
+    try {
+      this.solanaClient.loadWallet(this.config.wallet.keypair_path);
+    } catch (error) {
+      if (!this.simulationMode) {
+        throw error;
+      }
+      logger.error(
+        { error, keypair_path: this.config.wallet.keypair_path },
+        'Wallet reload failed; continuing wallet-less (simulation mode only)'
+      );
+    }
+
+    this.rebuildExecutionStack();
+    logger.info(
+      { simulationMode: this.simulationMode },
+      'Connections reloaded from settings (RPC + wallet + Jupiter rebuilt)'
+    );
+  }
+
+  /**
    * Apply a new configuration. Components that capture config at
    * construction (Trader/JupiterClient/JITO) are rebuilt so EVERY new value
    * takes effect without a restart; values read from this.config at loop

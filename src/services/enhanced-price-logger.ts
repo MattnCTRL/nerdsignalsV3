@@ -12,6 +12,7 @@
 import axios from 'axios';
 import { getDatabase } from '../lib/database.js';
 import { getLogger } from '../lib/logger.js';
+import { SettingsReloadWatcher } from '../lib/settings-reload.js';
 import { Config } from '../types/config.js';
 
 const logger = getLogger('enhanced-price-logger');
@@ -23,9 +24,17 @@ const SOL_MINT = 'So11111111111111111111111111111111111111112';
 // Jupiter Price API v3 (the legacy price.jup.ag/v4 host is DNS-dead).
 // Free tier via lite-api; pro host is used when JUPITER_API_KEY env is set.
 // API keys come from the environment ONLY — never hardcode them.
-const JUPITER_API_KEY = process.env.JUPITER_API_KEY;
-const JUPITER_PRICE_API_BASE = JUPITER_API_KEY ? 'https://api.jup.ag' : 'https://lite-api.jup.ag';
 const JUPITER_PRICE_API_PATH = '/price/v3';
+
+/**
+ * Read Jupiter auth at call time (not module load) so a key rotated through
+ * the Settings API — which refreshes process.env via reloadEnvFromDisk — takes
+ * effect on the next price fetch without restarting this process.
+ */
+function jupiterAuth(): { apiKey: string | undefined; base: string } {
+  const apiKey = process.env.JUPITER_API_KEY?.trim() || undefined;
+  return { apiKey, base: apiKey ? 'https://api.jup.ag' : 'https://lite-api.jup.ag' };
+}
 const COINGECKO_API_URL = 'https://api.coingecko.com/api/v3/simple/price';
 const BINANCE_API_URL = 'https://api.binance.com/api/v3/ticker/price';
 
@@ -64,6 +73,14 @@ class EnhancedPriceLogger {
   private lastPriceApiCall = 0;
   private isRunning = false;
   private intervalHandle?: NodeJS.Timeout;
+
+  // Refresh process.env when the Jupiter key is rotated via the Settings API.
+  // jupiterAuth() reads the key fresh per request, so no client rebuild is
+  // needed — the watcher just needs to re-read .env into this process.
+  private readonly reloadWatcher = new SettingsReloadWatcher(
+    'enhanced-price-logger',
+    () => {}
+  );
 
   constructor(
     private config: Config,
@@ -225,11 +242,12 @@ class EnhancedPriceLogger {
           await new Promise(resolve => setTimeout(resolve, backoff * 1000));
         }
 
-        const response = await axios.get(`${JUPITER_PRICE_API_BASE}${JUPITER_PRICE_API_PATH}`, {
+        const { apiKey, base } = jupiterAuth();
+        const response = await axios.get(`${base}${JUPITER_PRICE_API_PATH}`, {
           params: { ids: tokenIds.join(',') },
           headers: {
             'accept': 'application/json',
-            ...(JUPITER_API_KEY ? { 'x-api-key': JUPITER_API_KEY } : {})
+            ...(apiKey ? { 'x-api-key': apiKey } : {})
           },
           timeout: 10000
         }).catch((error: any) => {
@@ -557,6 +575,9 @@ class EnhancedPriceLogger {
    */
   private async logPrices(): Promise<void> {
     try {
+      // Pick up a rotated Jupiter key before this cycle's fetch.
+      await this.reloadWatcher.check();
+
       const snapshot = await this.computeSnapshotPriceApi();
 
       // Optional outlier filter

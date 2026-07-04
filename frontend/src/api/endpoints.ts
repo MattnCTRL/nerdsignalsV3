@@ -5,6 +5,12 @@
 
 import { apiClient } from './client';
 import type {
+  MaskedSettings,
+  ProbeResult,
+  SettingsMutationResponse,
+  SettingsTestSection,
+} from '@/types/settings';
+import type {
   ApiResponse,
   PaginatedResponse,
   LatestMarketData,
@@ -470,6 +476,83 @@ export const settingsProfilesAPI = {
    */
   delete: async (id: number): Promise<{ success: boolean; message: string; timestamp: number }> => {
     const response = await apiClient.delete<{ success: boolean; message: string; timestamp: number }>(`/control/settings/profiles/${id}`);
+    return response.data;
+  },
+};
+
+// ============================================================================
+// Infrastructure Settings API (credentials: RPC/Helius, Jupiter, wallet, Discord)
+//
+// Mutations use validateStatus:true-through so a 400 body (a rejected probe)
+// arrives as data instead of a thrown error — callers branch on `success`.
+// ============================================================================
+
+const passThrough = { validateStatus: () => true } as const;
+
+export interface RpcSettingsUpdate {
+  primaryEndpoint?: string;
+  heliusApiKey?: string;
+  fallbackEndpoints?: string[];
+  commitment?: 'processed' | 'confirmed' | 'finalized';
+  force?: boolean;
+}
+export interface JupiterSettingsUpdate {
+  apiUrl?: string;
+  apiKey?: string;
+  force?: boolean;
+}
+export interface WalletSettingsUpdate {
+  keypairPath?: string;
+  keypairJson?: string;
+}
+export interface NotificationSettingsUpdate {
+  discordEnabled?: boolean;
+  discordWebhookUrl?: string;
+}
+
+export const infraSettingsAPI = {
+  /** Masked snapshot of all infrastructure settings. */
+  get: async (): Promise<MaskedSettings> => {
+    const response = await apiClient.get<{ success: boolean; data: MaskedSettings }>('/settings');
+    return response.data.data;
+  },
+
+  /** Dry-run a credential without saving it. */
+  test: async (
+    section: SettingsTestSection,
+    candidate: Record<string, unknown>
+  ): Promise<ProbeResult> => {
+    const response = await apiClient.post<{ result: ProbeResult }>(
+      '/settings/test',
+      { section, ...candidate },
+      passThrough
+    );
+    return response.data?.result ?? { ok: false, message: 'No response from server' };
+  },
+
+  updateRpc: async (update: RpcSettingsUpdate): Promise<SettingsMutationResponse> => {
+    const response = await apiClient.put<SettingsMutationResponse>('/settings/rpc', update, passThrough);
+    return response.data;
+  },
+
+  updateJupiter: async (update: JupiterSettingsUpdate): Promise<SettingsMutationResponse> => {
+    const response = await apiClient.put<SettingsMutationResponse>('/settings/jupiter', update, passThrough);
+    return response.data;
+  },
+
+  updateWallet: async (update: WalletSettingsUpdate): Promise<SettingsMutationResponse> => {
+    const response = await apiClient.put<SettingsMutationResponse>('/settings/wallet', update, passThrough);
+    return response.data;
+  },
+
+  updateNotifications: async (
+    update: NotificationSettingsUpdate
+  ): Promise<SettingsMutationResponse> => {
+    const response = await apiClient.put<SettingsMutationResponse>(
+      '/settings/notifications',
+      update,
+      passThrough
+    );
     return response.data;
   },
 };

@@ -10,6 +10,7 @@ import { loadConfig } from '../lib/config-loader.js';
 import { initializeDatabase } from '../lib/database.js';
 import { initializeLogger, getLogger } from '../lib/logger.js';
 import { updateBalances } from '../lib/state-manager.js';
+import { SettingsReloadWatcher } from '../lib/settings-reload.js';
 import { SolanaClient } from '../execution/solana-client.js';
 import type { Config } from '../types/config.js';
 
@@ -23,10 +24,19 @@ class WalletBalanceTracker {
   private solanaClient: SolanaClient;
   private intervalHandle?: NodeJS.Timeout;
   private isRunning: boolean = false;
+  private readonly reloadWatcher: SettingsReloadWatcher;
 
   constructor(config: Config) {
     this.config = config;
     this.solanaClient = new SolanaClient(config.rpc);
+
+    // Rebuild the RPC client + wallet when infrastructure settings change
+    // (a rotated Helius key or wallet) without restarting this process.
+    this.reloadWatcher = new SettingsReloadWatcher('wallet-balance-tracker', () => {
+      this.config = loadConfig();
+      this.solanaClient = new SolanaClient(this.config.rpc);
+      this.solanaClient.loadWallet(this.config.wallet.keypair_path);
+    });
   }
 
   /**
@@ -75,6 +85,9 @@ class WalletBalanceTracker {
    */
   private async updateBalancesInState(): Promise<void> {
     try {
+      // Pick up rotated credentials before this cycle's blockchain calls.
+      await this.reloadWatcher.check();
+
       const balances = await this.fetchBalances();
 
       // Update state

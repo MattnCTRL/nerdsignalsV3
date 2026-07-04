@@ -65,4 +65,12 @@ export interface SystemState {
   simulation?: SimulationState;
   health: HealthState;
   updated_at: number | null;
+  /**
+   * Monotonic counter bumped whenever infrastructure settings (RPC/Helius,
+   * Jupiter, wallet, notifications) are changed through the Settings API. Long-
+   * running services read this fresh from disk each loop and rebuild their
+   * connections when it advances, so credential changes propagate across all
+   * processes without a restart.
+   */
+  settings_version?: number;
 }

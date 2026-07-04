@@ -7,6 +7,7 @@ import { loadConfig } from '../lib/config-loader.js';
 import { initializeDatabase, getDatabase } from '../lib/database.js';
 import { getLogger } from '../lib/logger.js';
 import { JupiterClient } from '../execution/jupiter-client.js';
+import { SettingsReloadWatcher } from '../lib/settings-reload.js';
 import { createErrorHandler, setupGlobalErrorHandlers, ErrorCategory, ErrorSeverity } from '../lib/error-handler.js';
 import { createOperationLogger, OperationType } from '../lib/operation-logger.js';
 import { updateServiceHealth } from '../lib/state-manager.js';
@@ -36,6 +37,7 @@ class PriceIngestorService {
   private jupiterClient: JupiterClient;
   private intervalId: NodeJS.Timeout | null = null;
   private running: boolean = false;
+  private reloadWatcher!: SettingsReloadWatcher;
 
   constructor() {
     const opId = opLogger.start(OperationType.SERVICE_START, {
@@ -64,6 +66,13 @@ class PriceIngestorService {
       logger.debug('Initializing Jupiter client...');
       this.jupiterClient = new JupiterClient(this.config.jupiter);
       logger.debug('Jupiter client initialized successfully');
+
+      // Rebuild the Jupiter client when a new API URL/key is saved, without
+      // restarting this process.
+      this.reloadWatcher = new SettingsReloadWatcher('price-ingestor', () => {
+        this.config = loadConfig();
+        this.jupiterClient = new JupiterClient(this.config.jupiter);
+      });
 
       logger.info('Price Ingestor Service initialized successfully');
       priceIngestorLog.success('Service initialized and ready', {
@@ -198,6 +207,9 @@ class PriceIngestorService {
     });
 
     try {
+      // Pick up a rotated Jupiter URL/key before this cycle's fetch.
+      await this.reloadWatcher.check();
+
       logger.debug('Fetching current price from Jupiter...');
 
       // Get current price from Jupiter
