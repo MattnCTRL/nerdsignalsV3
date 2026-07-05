@@ -78,7 +78,8 @@
       "max_loss_per_hour_usdc": 500,
       "max_loss_per_day_usdc": 2000,
       "min_balance_usdc": 100,
-      "min_balance_sol": 0.1
+      "min_balance_sol": 0.1,
+      "max_mtm_drawdown_usdc": 150
     },
     "reconciliation": {
       "enabled": true,

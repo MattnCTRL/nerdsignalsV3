@@ -57,6 +57,31 @@ export function createStateRouter(): Router {
   const router = Router();
 
   /**
+   * Latest engine gate verdict, from the most recent algorithm_executions
+   * row. blocked_by carries the algorithm-side reason (edge gate / no signal,
+   * written at insert) or the runner-side gate that stopped the loop
+   * (entry_spacing, cooldown, risk caps, mtm breaker, profit gate). null on
+   * an executed loop or on rows predating the column.
+   */
+  const resolveEngineGate = (): {
+    blocked_by: string | null;
+    direction: number;
+    timestamp: number;
+  } | null => {
+    try {
+      const row = getDatabase()
+        .prepare(
+          'SELECT blocked_by, direction, timestamp FROM algorithm_executions ORDER BY timestamp DESC LIMIT 1'
+        )
+        .get() as { blocked_by: string | null; direction: number; timestamp: number } | undefined;
+      return row ?? null;
+    } catch {
+      // Column may not exist yet on a pre-migration database
+      return null;
+    }
+  };
+
+  /**
    * GET /api/state
    * Get current system state
    */
@@ -73,6 +98,7 @@ export function createStateRouter(): Router {
         // balances (live wallet) is kept as-is for backward compatibility;
         // consumers that want mode-correct numbers use effective_balances
         effective_balances: resolveEffectiveBalances(state),
+        engine_gate: resolveEngineGate(),
         uptime,
         memory: {
           heapUsed: memory.heapUsed,

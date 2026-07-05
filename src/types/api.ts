@@ -235,6 +235,17 @@ export interface SystemStateResponse extends SystemState {
     last_updated: number | null;
     source: 'live' | 'simulated';
   };
+  /**
+   * Latest engine gate verdict from algorithm_executions. blocked_by names
+   * the gate that stopped the most recent loop from trading (edge gate
+   * reason, entry_spacing, cooldown, risk cap, mtm breaker, profit gate);
+   * null when the loop traded. Absent on pre-migration databases.
+   */
+  engine_gate?: {
+    blocked_by: string | null;
+    direction: number;
+    timestamp: number;
+  } | null;
 }
 
 export interface HealthCheckResponse {

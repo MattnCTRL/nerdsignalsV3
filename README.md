@@ -68,7 +68,29 @@ dashboard (`frontend/`) proxies `/api` and `/ws` to the API server.
   mode); divergence beyond tolerance pauses trading and stays paused until an
   operator explicitly acknowledges the halt.
 - **Circuit breakers.** Hourly/daily realized-loss limits (net of fees) and
-  minimum-balance floors stop trading before losses compound.
+  minimum-balance floors stop trading before losses compound. An optional
+  mark-to-market breaker (`risk.circuit_breakers.max_mtm_drawdown_usdc`)
+  additionally blocks new BUYs when realized + unrealized P&L falls below
+  the limit — realized-only breakers cannot see losses warehoused as
+  underwater open lots; this one can. Position-reducing sells, the stop-loss
+  step, and flatten mode keep running so the book can always be cut.
+- **Honest accounting.** The headline P&L is mark-to-market: realized net of
+  fees PLUS the unrealized mark on open lots. A realized-only number can read
+  positive while the open inventory is under water, which is exactly the
+  failure mode a tiny-take / wide-stop lot strategy produces.
+- **Data hygiene.** The price ingestor flags quotes whose mid deviates more
+  than 0.4% from both neighboring ticks (`quotes.suspect = 1`) — the
+  signature of a bad tick from a disagreeing source rather than a real move.
+  Live trading is never delayed or filtered by this; parameter fitting and
+  backtests must exclude suspect rows.
+- **Gate observability.** Every algorithm loop records why it did not trade in
+  `algorithm_executions.blocked_by` (edge gate reason, entry spacing, profit
+  gate, cooldown, risk caps, breakers), and the dashboard surfaces the latest
+  verdict — no more guessing why the engine is idle.
+- **Shadow signals.** Candidate EMA windows (3600s/4800s) are logged to a
+  separate `ema_shadow` table alongside the live EMA, so signal-horizon
+  decisions can be made on logged forward returns instead of in-sample
+  backtests. Nothing reads them for trading.
 - **Fail closed.** Stale market data skips the loop; a failed price fetch
   throws instead of falling back to a fabricated price; a wallet that fails to
   load aborts startup instead of continuing unsigned.
@@ -133,8 +155,9 @@ during development.
 
 The dashboard is a single operations screen: a live market header, a control
 sidebar (start/pause, flatten, simulation settings and reset), a performance
-strip (net realized P&L, today's net, unrealized P&L, fees paid, trades in
-the last 24 hours), a full-width price chart whose y-axis hugs the observed
+strip led by total mark-to-market P&L (realized net of fees + unrealized on
+open lots, with the split shown), an engine-gate card explaining why the
+last loop did or didn't trade, fees paid, and trades in the last 24 hours, a full-width price chart whose y-axis hugs the observed
 range so small moves stay visible, and side-by-side recent-transactions and
 open-lots panels. The Trades page lists every fill with per-trade realized
 P&L (gross and net of fees) under a matching summary strip. All numbers are

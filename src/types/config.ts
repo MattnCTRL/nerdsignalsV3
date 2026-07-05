@@ -126,6 +126,13 @@ export const RiskConfigSchema = z.object({
     max_loss_per_day_usdc: z.number().positive(),
     min_balance_usdc: z.number().positive(),
     min_balance_sol: z.number().positive(),
+    max_mtm_drawdown_usdc: z
+      .number()
+      .positive()
+      .optional()
+      .describe(
+        'Block new BUYs when total mark-to-market P&L (realized net of fees + unrealized on open lots) falls below -N USDC. The realized-loss breakers cannot see losses warehoused as underwater inventory; this one can. Omit to disable.'
+      ),
   }),
   reconciliation: z
     .object({

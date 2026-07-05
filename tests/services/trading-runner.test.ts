@@ -248,6 +248,7 @@ function makeTestConfig(): any {
   config.risk.circuit_breakers.max_loss_per_day_usdc = 2000;
   config.risk.circuit_breakers.min_balance_sol = 0.1;
   config.risk.circuit_breakers.min_balance_usdc = 100;
+  config.risk.circuit_breakers.max_mtm_drawdown_usdc = 10_000;
   config.risk.reconciliation.enabled = true;
   config.risk.reconciliation.interval_loops = 5;
   config.risk.reconciliation.tolerance_sol = 0.02;
@@ -539,6 +540,31 @@ describe('TradingRunnerService.executeTradingLoop', () => {
     seedMarket();
     // realized_pnl -450, fees 2 x 10 = 20 => net -470 > -500 limit
     seedLossHistory(-450, 10);
+    const service = makeService();
+
+    await service.executeTradingLoop();
+
+    expect(h.executeTradeCalls).toHaveLength(1);
+  });
+
+  it('MTM drawdown breaker blocks new BUYs when realized+unrealized falls below -limit', async () => {
+    seedMarket();
+    // All-time realized -470 net; hourly/daily limits are 500/2000 so only the
+    // MTM breaker (limit 100) can be the blocker here.
+    seedLossHistory(-450, 10);
+    h.config.risk.circuit_breakers.max_mtm_drawdown_usdc = 100;
+    const service = makeService();
+
+    await service.executeTradingLoop();
+
+    expect(h.algoCalls).toHaveLength(1); // algorithm ran, MTM breaker blocked
+    expect(h.executeTradeCalls).toHaveLength(0);
+  });
+
+  it('MTM drawdown breaker is disabled when the config omits it', async () => {
+    seedMarket();
+    seedLossHistory(-450, 10);
+    delete (h.config.risk.circuit_breakers as Record<string, unknown>).max_mtm_drawdown_usdc;
     const service = makeService();
 
     await service.executeTradingLoop();

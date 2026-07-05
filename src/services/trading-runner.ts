@@ -103,6 +103,20 @@ class TradingRunnerService {
   private consecutiveTradeFailures: number = 0;
   /** Timestamp (ms) of the most recent failed trade attempt */
   private lastTradeFailureTs: number | null = null;
+  /** Rowid of this loop's algorithm_executions insert (for blocked_by updates) */
+  private lastAlgoExecutionId: number | null = null;
+  /**
+   * Whether algorithm_executions has the blocked_by column. Migrations are
+   * non-fatal for existing databases, so the engine may run against a schema
+   * that predates the column — telemetry then degrades gracefully to the
+   * legacy INSERT instead of failing every loop (which would also starve the
+   * health monitor's loop-liveness heartbeat).
+   */
+  private hasBlockedByColumn: boolean | null = null;
+  /** Reason recorded by the gate that blocked this loop (observability) */
+  private loopBlockReason: string | null = null;
+  /** MTM drawdown breaker latch: log the event once per breach, not per loop */
+  private mtmBreakerActive: boolean = false;
 
   constructor() {
     logger.info('Initializing Trading Runner Service');
@@ -694,7 +708,8 @@ class TradingRunnerService {
 
       const algorithmOutput = executeAlgorithm(algorithmInputs, this.config.algorithm, costContext);
 
-      // Store algorithm execution in database
+      // Store algorithm execution in database (records blocked_by for
+      // algorithm-side blocks; runner gates below update it via markLoopBlocked)
       this.storeAlgorithmExecution(algorithmOutput);
 
       const order = algorithmOutput.execution.orders[0];
@@ -721,6 +736,7 @@ class TradingRunnerService {
         order.side === 'BUY' &&
         !this.checkEntryGates(marketState.price, this.positionManager.getTradableLotCount())
       ) {
+        this.markLoopBlocked(this.loopBlockReason ?? 'entry_gate');
         this.syncHonestPosition(marketState.price);
         updateServiceHealth('trading_runner', 'healthy');
         return;
@@ -729,6 +745,7 @@ class TradingRunnerService {
       // ── 9. Risk checks (limits + circuit breakers) ────────────────────────
       if (!(await this.checkRiskLimits(algorithmOutput, marketState.price, order.side))) {
         logger.warn('Risk limits exceeded, skipping execution');
+        this.markLoopBlocked(this.loopBlockReason ?? 'risk_limit');
         this.syncHonestPosition(marketState.price);
         updateServiceHealth('trading_runner', 'healthy');
         return;
@@ -736,6 +753,7 @@ class TradingRunnerService {
 
       // ── 10. Cooldown ──────────────────────────────────────────────────────
       if (!this.checkCooldown()) {
+        this.markLoopBlocked('cooldown');
         this.syncHonestPosition(marketState.price);
         updateServiceHealth('trading_runner', 'healthy');
         return;
@@ -754,6 +772,7 @@ class TradingRunnerService {
             { position, side: order.side },
             'SELL requested with no meaningful position, skipping'
           );
+          this.markLoopBlocked('sell_no_position');
           this.syncHonestPosition(marketState.price);
           updateServiceHealth('trading_runner', 'healthy');
           return;
@@ -778,6 +797,7 @@ class TradingRunnerService {
             { price: marketState.price, minExitProfitPct, feeAllowancePct },
             'Profit gate: no open lot is sellable at a profit, skipping SELL'
           );
+          this.markLoopBlocked('profit_gate');
           this.syncHonestPosition(marketState.price);
           updateServiceHealth('trading_runner', 'healthy');
           return;
@@ -805,6 +825,7 @@ class TradingRunnerService {
           { notionalUsdc, minTradeUsdc: this.config.execution.min_trade_usdc },
           'Order notional below minimum trade size, skipping'
         );
+        this.markLoopBlocked('below_min_trade_size');
         this.syncHonestPosition(marketState.price);
         updateServiceHealth('trading_runner', 'healthy');
         return;
@@ -825,6 +846,12 @@ class TradingRunnerService {
       this.recordTradeOutcome(tradeResult.success);
 
       const pending = (tradeResult as { pending?: boolean }).pending === true;
+
+      // Observability: a loop that reached execution but did not fill must
+      // not read as "traded" (blocked_by NULL). Record the honest outcome.
+      if (!tradeResult.success) {
+        this.markLoopBlocked(pending ? 'trade_pending' : 'trade_failed');
+      }
 
       logger.info(
         {
@@ -1185,6 +1212,7 @@ class TradingRunnerService {
         { openLotCount, maxOpenLots },
         'Entry gate: max_open_lots reached, skipping BUY'
       );
+      this.loopBlockReason = 'max_open_lots';
       return false;
     }
 
@@ -1200,6 +1228,7 @@ class TradingRunnerService {
         { price, cheapestOpenLotCost: cheapestCost, maxEntryPrice, entrySpacingPct },
         'Entry gate: entry_spacing_pct below cheapest open lot not met, skipping BUY'
       );
+      this.loopBlockReason = `entry_spacing: need <= ${maxEntryPrice.toFixed(2)}`;
       return false;
     }
 
@@ -1371,21 +1400,68 @@ class TradingRunnerService {
     const db = getDatabase();
 
     try {
-      const stmt = db.prepare(`
-        INSERT INTO algorithm_executions (
-          timestamp, loop_interval_ms,
-          price, ema, delta, volatility, spread_pct, rsi, momentum,
-          position, target_position,
-          signal_mr, signal_rsi, signal_mom,
-          pressure_u, pressure_u_adj, intensity, direction,
-          rate_lambda, n_orders, flow_f, slice_notional,
-          orders_executed, total_volume
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `);
+      // Detect the observability column once. Migrations are deliberately
+      // non-fatal on existing databases, so this engine may be running
+      // against a schema without blocked_by — telemetry must degrade to the
+      // legacy INSERT rather than fail every loop (losing ALL algorithm rows
+      // and the health monitor's loop-liveness heartbeat with them).
+      if (this.hasBlockedByColumn === null) {
+        try {
+          const info = db.pragma('table_info(algorithm_executions)') as Array<{ name: string }>;
+          this.hasBlockedByColumn = info.some((col) => col.name === 'blocked_by');
+          if (!this.hasBlockedByColumn) {
+            logger.warn(
+              'algorithm_executions.blocked_by column missing (migration not applied) — gate observability disabled until the next successful migration'
+            );
+          }
+        } catch {
+          this.hasBlockedByColumn = false;
+        }
+      }
+
+      const stmt = this.hasBlockedByColumn
+        ? db.prepare(`
+            INSERT INTO algorithm_executions (
+              timestamp, loop_interval_ms,
+              price, ema, delta, volatility, spread_pct, rsi, momentum,
+              position, target_position,
+              signal_mr, signal_rsi, signal_mom,
+              pressure_u, pressure_u_adj, intensity, direction,
+              rate_lambda, n_orders, flow_f, slice_notional,
+              orders_executed, total_volume, blocked_by
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `)
+        : db.prepare(`
+            INSERT INTO algorithm_executions (
+              timestamp, loop_interval_ms,
+              price, ema, delta, volatility, spread_pct, rsi, momentum,
+              position, target_position,
+              signal_mr, signal_rsi, signal_mom,
+              pressure_u, pressure_u_adj, intensity, direction,
+              rate_lambda, n_orders, flow_f, slice_notional,
+              orders_executed, total_volume
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `);
 
       const delta = (output.inputs.EMA - output.inputs.P) / output.inputs.EMA;
 
-      stmt.run(
+      // Algorithm-side block reason, known at insert time. Runner-side gates
+      // (entry spacing, risk caps, cooldown, profit gate) fire AFTER this
+      // insert and update the row via markLoopBlocked. NULL = order emitted
+      // and (unless later updated) executed.
+      const emittedNoOrder = output.execution.orders.length === 0;
+      const blockedBy = !emittedNoOrder
+        ? null
+        : output.edge_gate && !output.edge_gate.allowed
+          ? `edge_gate: ${output.edge_gate.reason}`
+          : output.intensity.dir === 0
+            ? 'no_signal'
+            : 'no_order_emitted';
+
+      // Reset per-loop observability state now that this loop's row exists
+      this.loopBlockReason = null;
+
+      const params: Array<number | string | null> = [
         Date.now(),
         this.safeNumber(output.inputs.T_loop * 1000, 20000),
         this.safeNumber(output.inputs.P),
@@ -1409,10 +1485,34 @@ class TradingRunnerService {
         this.safeNumber(output.size.F),
         this.safeNumber(output.size.slice_notional),
         output.execution.orders.length,
-        output.execution.orders.reduce((sum, o) => sum + o.notional_usdc, 0)
-      );
+        output.execution.orders.reduce((sum, o) => sum + o.notional_usdc, 0),
+      ];
+      if (this.hasBlockedByColumn) {
+        params.push(blockedBy);
+      }
+
+      const result = stmt.run(...params);
+
+      this.lastAlgoExecutionId = this.hasBlockedByColumn ? Number(result.lastInsertRowid) : null;
     } catch (error) {
       logger.error({ error }, 'Failed to store algorithm execution');
+      this.lastAlgoExecutionId = null;
+    }
+  }
+
+  /**
+   * Record which runner-side gate stopped this loop from trading, on the
+   * algorithm_executions row written earlier in the same loop. Best-effort:
+   * observability must never break the loop.
+   */
+  private markLoopBlocked(reason: string): void {
+    if (this.lastAlgoExecutionId === null) return;
+    try {
+      getDatabase()
+        .prepare('UPDATE algorithm_executions SET blocked_by = ? WHERE id = ?')
+        .run(reason, this.lastAlgoExecutionId);
+    } catch (error) {
+      logger.debug({ error, reason }, 'Failed to record loop block reason');
     }
   }
 
@@ -1434,6 +1534,7 @@ class TradingRunnerService {
     // Check max position (BUYs only: SELLs reduce the position)
     if (increasesExposure && Math.abs(output.inputs.x) >= this.config.risk.max_position_sol) {
       logger.warn({ position: output.inputs.x }, 'Max position limit reached');
+      this.loopBlockReason = 'max_position_sol';
       return false;
     }
 
@@ -1441,6 +1542,7 @@ class TradingRunnerService {
     const positionSummary = this.positionManager.getPositionSummary(price);
     if (increasesExposure && positionSummary.totalCost >= this.config.risk.max_exposure_usdc) {
       logger.warn({ exposure: positionSummary.totalCost }, 'Max exposure limit reached');
+      this.loopBlockReason = 'max_exposure_usdc';
       return false;
     }
 
@@ -1453,6 +1555,7 @@ class TradingRunnerService {
       const message = `Circuit breaker: hourly realized loss ${hourlyPnl.toFixed(2)} USDC exceeds limit ${breakers.max_loss_per_hour_usdc}`;
       logger.warn({ hourlyPnl }, message);
       this.logEvent('CIRCUIT_BREAKER_HOURLY_LOSS', 'ERROR', message, { hourly_pnl: hourlyPnl });
+      this.loopBlockReason = 'breaker_hourly_loss';
       return false;
     }
 
@@ -1462,7 +1565,47 @@ class TradingRunnerService {
       const message = `Circuit breaker: daily realized loss ${dailyPnl.toFixed(2)} USDC exceeds limit ${breakers.max_loss_per_day_usdc}`;
       logger.warn({ dailyPnl }, message);
       this.logEvent('CIRCUIT_BREAKER_DAILY_LOSS', 'ERROR', message, { daily_pnl: dailyPnl });
+      this.loopBlockReason = 'breaker_daily_loss';
       return false;
+    }
+
+    // Circuit breaker: mark-to-market drawdown (BUYs only). The realized-loss
+    // breakers above cannot see losses warehoused as underwater open lots —
+    // the strategy books small wins and holds losses as inventory, so a bad
+    // stretch shows up in MTM long before a realized loss trips anything.
+    // Blocks new exposure only: SELLs, the stop-loss step, and flatten mode
+    // still run so the book can always be reduced.
+    const mtmLimit = breakers.max_mtm_drawdown_usdc;
+    if (increasesExposure && mtmLimit != null && mtmLimit > 0) {
+      // Anchor "all-time" to the current sim era: a non-purge simulation
+      // reset (SIM_RESET event) keeps old fills/realizations in the DB, and
+      // counting a previous era's realized loss would jam this breaker
+      // permanently in the fresh era (no lots -> unrealized 0, realized
+      // frozen at the old loss, every BUY blocked forever).
+      const eraStartMs = this.simulationMode ? this.getSimEraStartMs() : 0;
+      const realizedNet = this.getRealizedPnlNetOfFees(eraStartMs);
+      const mtmTotal = realizedNet + positionSummary.unrealizedPnL;
+      if (mtmTotal <= -mtmLimit) {
+        const message = `Circuit breaker: MTM drawdown ${mtmTotal.toFixed(2)} USDC (realized ${realizedNet.toFixed(2)} + unrealized ${positionSummary.unrealizedPnL.toFixed(2)}) exceeds limit ${mtmLimit} — blocking new BUYs`;
+        logger.warn({ mtmTotal, realizedNet, unrealized: positionSummary.unrealizedPnL }, message);
+        if (!this.mtmBreakerActive) {
+          // Latch: one event per breach episode, not one per loop
+          this.mtmBreakerActive = true;
+          this.logEvent('CIRCUIT_BREAKER_MTM_DRAWDOWN', 'ERROR', message, {
+            mtm_total: mtmTotal,
+            realized_net: realizedNet,
+            unrealized: positionSummary.unrealizedPnL,
+          });
+        }
+        this.loopBlockReason = 'mtm_drawdown_breaker';
+        return false;
+      }
+      if (this.mtmBreakerActive) {
+        this.mtmBreakerActive = false;
+        this.logEvent('CIRCUIT_BREAKER_MTM_RECOVERED', 'INFO',
+          `MTM drawdown recovered to ${mtmTotal.toFixed(2)} USDC — new BUYs allowed again`,
+          { mtm_total: mtmTotal });
+      }
     }
 
     // Circuit breaker: minimum balances (live wallet or simulated wallet)
@@ -1482,6 +1625,7 @@ class TradingRunnerService {
         sol: balances.sol,
         usdc: balances.usdc,
       });
+      this.loopBlockReason = 'breaker_min_balance';
       return false;
     }
 
@@ -1492,6 +1636,7 @@ class TradingRunnerService {
         { fillsLastHour, maxTradesPerHour: this.config.execution.max_trades_per_hour },
         'Trades-per-hour cap reached'
       );
+      this.loopBlockReason = 'max_trades_per_hour';
       return false;
     }
 
@@ -1503,6 +1648,23 @@ class TradingRunnerService {
    * current simulated flag. Fees are summed over ALL fills in the window
    * (buys and sells) — every transaction costs money.
    */
+  /**
+   * Start of the current simulation era: the most recent SIM_RESET event
+   * (written by /api/control/simulation/reset-balances), or 0 when the sim
+   * has never been reset. Used to scope the MTM breaker's realized P&L to
+   * the era actually being traded.
+   */
+  private getSimEraStartMs(): number {
+    try {
+      const row = getDatabase()
+        .prepare(`SELECT MAX(timestamp) AS ts FROM events WHERE event_type = 'SIM_RESET'`)
+        .get() as { ts: number | null };
+      return row?.ts ?? 0;
+    } catch {
+      return 0;
+    }
+  }
+
   private getRealizedPnlNetOfFees(sinceMs: number): number {
     const db = getDatabase();
     const simulated = this.simulationMode ? 1 : 0;

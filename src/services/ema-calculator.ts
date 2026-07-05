@@ -35,11 +35,23 @@ interface EMARecord {
   priceCount: number;
 }
 
+/**
+ * Candidate EMA windows logged in parallel with the live one (into the
+ * separate ema_shadow table — ema_history readers take the latest row without
+ * filtering window_seconds, so shadow rows there would corrupt the live
+ * signal). Purely observational: nothing reads these for trading. They exist
+ * so the EMA-window decision (1200s vs longer) can be made on logged truth
+ * after 1-2 weeks instead of on in-sample replays.
+ */
+const SHADOW_EMA_WINDOWS_SECONDS = [3600, 4800] as const;
+
 class EMACalculatorService {
   private config: ReturnType<typeof loadConfig>;
   private intervalId: NodeJS.Timeout | null = null;
   private running: boolean = false;
   private lastEMA: number | null = null;
+  /** Last EMA per shadow window (same bootstrap-then-exponential scheme) */
+  private lastShadowEMA: Map<number, number> = new Map();
 
   constructor() {
     const opId = opLogger.start(OperationType.SERVICE_START, { service: 'ema-calculator' });
@@ -179,6 +191,14 @@ class EMACalculatorService {
       // Update last EMA
       this.lastEMA = emaValue;
 
+      // Shadow EMAs: same price stream, candidate windows, separate table.
+      // Never allowed to fail the live calculation.
+      try {
+        this.updateShadowEMAs(currentTime, quotes[quotes.length - 1]?.mid_price ?? emaValue);
+      } catch (shadowError) {
+        logger.debug({ error: shadowError }, 'Shadow EMA update failed (ignored)');
+      }
+
       opLogger.success(opId, {
         emaValue: emaValue.toFixed(2),
         priceCount: quotes.length,
@@ -231,6 +251,37 @@ class EMACalculatorService {
   /**
    * Get recent quotes from database
    */
+  /**
+   * Compute and persist the shadow-window EMAs. Bootstrap each window with an
+   * SMA over its own lookback (like the live EMA), then update exponentially
+   * with an alpha derived from that window and the service interval.
+   */
+  private updateShadowEMAs(timestamp: number, latestPrice: number): void {
+    const db = getDatabase();
+    const intervalSeconds = this.config.services.ema_calculator.interval_seconds;
+    const stmt = db.prepare(
+      'INSERT INTO ema_shadow (timestamp, window_seconds, ema_value) VALUES (?, ?, ?)'
+    );
+
+    for (const windowSeconds of SHADOW_EMA_WINDOWS_SECONDS) {
+      let value: number;
+      const last = this.lastShadowEMA.get(windowSeconds);
+
+      if (last === undefined) {
+        // Bootstrap with an SMA over this window's own lookback
+        const quotes = this.getRecentQuotes(timestamp - windowSeconds * 1000);
+        if (quotes.length === 0) continue;
+        value = mean(quotes.map((q) => q.mid_price));
+      } else {
+        const alpha = alphaFromWindow(windowSeconds / intervalSeconds);
+        value = calculateEMA(latestPrice, last, alpha);
+      }
+
+      this.lastShadowEMA.set(windowSeconds, value);
+      stmt.run(timestamp, windowSeconds, value);
+    }
+  }
+
   private getRecentQuotes(timestampStart: number): Quote[] {
     const db = getDatabase();
 

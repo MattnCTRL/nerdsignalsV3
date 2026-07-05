@@ -337,6 +337,14 @@ class PriceIngestorService {
         record.spreadPct
       );
 
+      // Despike (data hygiene): with the current quote written, the previous
+      // quote in the TABLE now has both neighbors — flag it suspect when its
+      // mid deviates >0.4% from both, the signature of an isolated bad tick
+      // (e.g. a disagreeing source) rather than a real move. Flag-only and
+      // one tick delayed: the live path never rejects or delays a quote;
+      // parameter fitting and backtests filter on suspect=0.
+      this.flagSuspectQuote();
+
       logger.debug({
         rowId: result.lastInsertRowid,
         timestamp: record.timestamp
@@ -360,6 +368,58 @@ class PriceIngestorService {
 
       opLogger.failure(opId, error);
       throw error;
+    }
+  }
+
+  /**
+   * Two-sided despike check over the TABLE's trailing three rows (by
+   * timestamp), not this writer's own inserts: quotes has more than one
+   * writer (enhanced-price-logger also inserts), and a bad tick is defined
+   * by disagreement with its true timestamp-adjacent neighbors in the merged
+   * stream — including rows another process wrote. Marks the middle row
+   * suspect when its mid deviates >0.4% from both neighbors. Best-effort —
+   * hygiene must never break ingestion.
+   */
+  private flagSuspectQuote(): void {
+    const DESPIKE_THRESHOLD = 0.004; // 0.4% vs both neighbors
+
+    try {
+      const db = getDatabase();
+      const rows = db
+        .prepare(
+          'SELECT id, mid_price, suspect FROM quotes ORDER BY timestamp DESC, id DESC LIMIT 3'
+        )
+        .all() as Array<{ id: number; mid_price: number; suspect: number | null }>;
+
+      if (rows.length < 3) return;
+      const [current, middle, oldest] = rows as [
+        { id: number; mid_price: number; suspect: number | null },
+        { id: number; mid_price: number; suspect: number | null },
+        { id: number; mid_price: number; suspect: number | null },
+      ];
+
+      if (middle.suspect === 1) return; // already flagged
+      if (oldest.mid_price <= 0 || current.mid_price <= 0 || middle.mid_price <= 0) return;
+
+      const devBefore = Math.abs(middle.mid_price / oldest.mid_price - 1);
+      const devAfter = Math.abs(middle.mid_price / current.mid_price - 1);
+
+      if (devBefore > DESPIKE_THRESHOLD && devAfter > DESPIKE_THRESHOLD) {
+        db.prepare('UPDATE quotes SET suspect = 1 WHERE id = ?').run(middle.id);
+        logger.warn(
+          {
+            rowId: middle.id,
+            mid: middle.mid_price,
+            neighborBefore: oldest.mid_price,
+            neighborAfter: current.mid_price,
+            devBeforePct: (devBefore * 100).toFixed(3),
+            devAfterPct: (devAfter * 100).toFixed(3),
+          },
+          'Quote flagged suspect: mid deviates >0.4% from both neighbors (isolated spike)'
+        );
+      }
+    } catch (error) {
+      logger.debug({ error }, 'Despike check failed (ignored)');
     }
   }
 

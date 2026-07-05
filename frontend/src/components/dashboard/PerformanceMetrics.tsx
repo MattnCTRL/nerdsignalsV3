@@ -84,6 +84,51 @@ function pnlCardColor(value: number | null | undefined): CardColor {
   return 'gray';
 }
 
+/**
+ * Humanize the engine's latest gate verdict (state.engine_gate.blocked_by).
+ * The raw reason is machine-oriented ("entry_spacing: need <= 81.55"); the
+ * card shows a short label with the detail in the subline/tooltip.
+ */
+function humanizeGate(blockedBy: string | null | undefined): {
+  label: string;
+  detail?: string;
+  color: CardColor;
+} {
+  if (blockedBy == null) return { label: 'CLEAR', detail: 'last loop traded', color: 'green' };
+  if (blockedBy.startsWith('edge_gate')) {
+    return {
+      label: 'EDGE GATE',
+      detail: blockedBy.split(':').slice(1).join(':').trim() || undefined,
+      color: 'blue',
+    };
+  }
+  if (blockedBy.startsWith('entry_spacing')) {
+    return {
+      label: 'ENTRY SPACING',
+      detail: blockedBy.split(':').slice(1).join(':').trim() || undefined,
+      color: 'cyan',
+    };
+  }
+  const map: Record<string, { label: string; color: CardColor }> = {
+    no_signal: { label: 'NO SIGNAL', color: 'gray' },
+    profit_gate: { label: 'PROFIT GATE', color: 'purple' },
+    cooldown: { label: 'COOLDOWN', color: 'amber' },
+    max_open_lots: { label: 'LOTS CAP', color: 'amber' },
+    max_position_sol: { label: 'POSITION CAP', color: 'amber' },
+    max_exposure_usdc: { label: 'EXPOSURE CAP', color: 'amber' },
+    max_trades_per_hour: { label: 'RATE CAP', color: 'amber' },
+    mtm_drawdown_breaker: { label: 'MTM BREAKER', color: 'red' },
+    breaker_hourly_loss: { label: 'LOSS BREAKER', color: 'red' },
+    breaker_daily_loss: { label: 'LOSS BREAKER', color: 'red' },
+    breaker_min_balance: { label: 'BALANCE FLOOR', color: 'red' },
+    sell_no_position: { label: 'FLAT (NO SELL)', color: 'gray' },
+    below_min_trade_size: { label: 'MIN SIZE', color: 'gray' },
+    trade_failed: { label: 'TRADE FAILED', color: 'red' },
+    trade_pending: { label: 'TX PENDING', color: 'amber' },
+  };
+  return map[blockedBy] ?? { label: blockedBy.toUpperCase().slice(0, 14), color: 'gray' };
+}
+
 export function PerformanceMetrics() {
   // Get WebSocket data
   const systemState = useWSStore((state) => state.systemState);
@@ -109,11 +154,13 @@ export function PerformanceMetrics() {
   const state = systemState || initialState;
 
   // ---- P&L (the answer to "am I making money?") --------------------------
-  // Net of fees is the honest number; gross is only a fallback for older
-  // backends that do not report the net fields yet.
+  // The headline is TOTAL mark-to-market P&L: realized net of fees PLUS the
+  // unrealized mark on open lots. Realized-only is an illusion here — the
+  // strategy books small wins and warehouses losses as open inventory, so a
+  // realized-only headline can read positive while the book is under water.
   const netAllTime = tradesSummary?.realizedPnlNet ?? null;
   const grossAllTime = tradesSummary?.realizedPnlGross ?? tradesSummary?.totalPnl ?? null;
-  const pnlValue = netAllTime ?? grossAllTime;
+  const realizedValue = netAllTime ?? grossAllTime;
   const pnlIsNet = netAllTime != null;
   const netToday = tradesSummary?.realizedPnlNetToday ?? null;
   const feesTotal = tradesSummary?.feesTotal ?? null;
@@ -123,13 +170,30 @@ export function PerformanceMetrics() {
     positionData?.summary?.unrealizedPnl ??
     null;
 
+  // MTM presentation requires the NET realized figure — summing gross
+  // realized with unrealized and labeling it "realized (net of fees)" would
+  // lie on older backends that only report gross.
+  const totalMtm = netAllTime != null && unrealized != null ? netAllTime + unrealized : null;
+  const pnlValue = totalMtm ?? realizedValue;
+  const pnlIsMtm = totalMtm != null;
+
   const pnlTooltip = [
-    pnlIsNet ? 'Realized P&L net of fees' : 'Realized P&L GROSS of fees (net unavailable)',
-    grossAllTime != null ? `Gross: ${formatSignedUSD(grossAllTime)}` : null,
+    pnlIsMtm
+      ? 'Total mark-to-market P&L: realized (net of fees) + unrealized on open lots'
+      : pnlIsNet
+        ? 'Realized P&L net of fees (unrealized unavailable)'
+        : 'Realized P&L GROSS of fees (net unavailable)',
+    realizedValue != null ? `Realized: ${formatSignedUSD(realizedValue)}` : null,
+    unrealized != null ? `Unrealized: ${formatSignedUSD(unrealized)}` : null,
+    grossAllTime != null ? `Gross realized: ${formatSignedUSD(grossAllTime)}` : null,
     feesTotal != null ? `Fees: ${formatUSD(feesTotal)}` : null,
   ]
     .filter(Boolean)
     .join(' | ');
+
+  // ---- Engine gate (why the last loop did or didn't trade) ---------------
+  const engineGate = state?.engine_gate ?? null;
+  const gate = engineGate !== null ? humanizeGate(engineGate.blocked_by) : null;
 
   // ---- Last execution (with fallbacks) -----------------------------------
   // state manager -> control status -> most recent fill timestamp
@@ -149,11 +213,23 @@ export function PerformanceMetrics() {
     icon: typeof ChartBarIcon;
   }[] = [
     {
-      label: 'UNREALIZED P&L',
-      value: formatSignedUSD(unrealized, 2, '—'),
-      subline: `${state?.position?.open_lots ?? positionData?.summary?.openLots ?? 0} open lots`,
-      color: pnlCardColor(unrealized),
-      title: 'Unrealized P&L on the open position at the current price',
+      label: 'ENGINE GATE',
+      value: gate?.label ?? '—',
+      subline:
+        gate?.detail ??
+        (engineGate?.timestamp
+          ? `as of ${new Date(engineGate.timestamp).toLocaleTimeString('en-US', {
+              hour: '2-digit',
+              minute: '2-digit',
+              second: '2-digit',
+            })}`
+          : undefined),
+      color: gate?.color ?? 'gray',
+      title: engineGate?.blocked_by
+        ? `Last loop blocked by: ${engineGate.blocked_by}`
+        : engineGate
+          ? 'Last loop emitted and executed a trade'
+          : 'Gate observability activates after the next backend restart',
       icon: ScaleIcon,
     },
     {
@@ -213,16 +289,33 @@ export function PerformanceMetrics() {
         <div className="flex items-center justify-between relative z-10">
           <div className="flex-1 min-w-0">
             <div className="text-[10px] text-gray-400 uppercase tracking-widest mb-1 font-semibold">
-              {pnlIsNet ? 'NET P&L (ALL-TIME)' : 'P&L GROSS (ALL-TIME)'}
+              {pnlIsMtm ? 'TOTAL P&L (MTM)' : pnlIsNet ? 'NET REALIZED P&L' : 'P&L GROSS (ALL-TIME)'}
             </div>
             <div className={`text-xl font-bold tabular-nums ${pnlStyles.text} drop-shadow-[0_0_8px_currentColor]`}>
               {formatSignedUSD(pnlValue, 2, '—')}
             </div>
             <div className="text-[10px] text-gray-400 mt-1 tabular-nums">
-              Today:{' '}
-              <span className={COLOR_STYLES[pnlCardColor(netToday)].text}>
-                {formatSignedUSD(netToday, 2, '—')}
-              </span>
+              {pnlIsMtm ? (
+                <>
+                  R{' '}
+                  <span className={COLOR_STYLES[pnlCardColor(realizedValue)].text}>
+                    {formatSignedUSD(realizedValue, 2, '—')}
+                  </span>
+                  {' · '}U{' '}
+                  <span className={COLOR_STYLES[pnlCardColor(unrealized)].text}>
+                    {formatSignedUSD(unrealized, 2, '—')}
+                  </span>
+                  {' · '}
+                  {state?.position?.open_lots ?? positionData?.summary?.openLots ?? 0} lots
+                </>
+              ) : (
+                <>
+                  Today:{' '}
+                  <span className={COLOR_STYLES[pnlCardColor(netToday)].text}>
+                    {formatSignedUSD(netToday, 2, '—')}
+                  </span>
+                </>
+              )}
             </div>
           </div>
           <ChartBarIcon className={`w-7 h-7 ${pnlStyles.iconGlow}`} />

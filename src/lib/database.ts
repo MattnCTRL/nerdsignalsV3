@@ -419,6 +419,62 @@ export function applyMigrations(): void {
       throw err;
     }
 
+    // Migration 6: Observability + data hygiene + shadow signals
+    // - algorithm_executions.blocked_by: which gate stopped the loop from
+    //   trading (edge gate reason, entry spacing, risk cap, cooldown, ...).
+    //   NULL means the loop traded or predates this column. Note that
+    //   orders_executed records the ALGORITHM's post-edge-gate emission,
+    //   before the runner's own gates — blocked_by disambiguates the rest.
+    // - quotes.suspect: 1 when a quote's mid deviates >0.4% from BOTH
+    //   neighbors (despike flag; live consumers ignore it, parameter fitting
+    //   filters on suspect=0).
+    // - ema_shadow: candidate EMA windows logged alongside the live one for
+    //   the pre-registered window comparison. A separate table on purpose:
+    //   every ema_history reader takes the latest row without filtering
+    //   window_seconds, so shadow rows there would corrupt the live signal.
+    try {
+      const observabilityColumns: Array<{ table: string; column: string; type: string }> = [
+        { table: 'algorithm_executions', column: 'blocked_by', type: 'TEXT' },
+        { table: 'quotes', column: 'suspect', type: 'INTEGER DEFAULT 0' },
+      ];
+
+      for (const { table, column, type } of observabilityColumns) {
+        const info = db.pragma(`table_info(${table})`) as Array<{ name: string }>;
+        if (!info.some((col) => col.name === column)) {
+          logger.info({ table, column }, 'Adding observability column');
+          db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+          migrationsApplied++;
+        }
+      }
+
+      const shadowExists = db
+        .prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name='ema_shadow'`)
+        .get();
+      if (!shadowExists) {
+        logger.info('Creating ema_shadow table');
+        db.exec(`
+          CREATE TABLE IF NOT EXISTS ema_shadow (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp INTEGER NOT NULL,
+            window_seconds INTEGER NOT NULL,
+            ema_value REAL NOT NULL,
+            created_at INTEGER DEFAULT (strftime('%s', 'now') * 1000)
+          );
+          CREATE INDEX IF NOT EXISTS idx_ema_shadow_window_ts
+            ON ema_shadow(window_seconds, timestamp DESC);
+        `);
+        migrationsApplied++;
+      }
+    } catch (err) {
+      getErrorHandler().handle(
+        err as Error,
+        ErrorCategory.DATABASE_QUERY,
+        ErrorSeverity.ERROR,
+        { operation: 'addObservabilityMigrations' }
+      );
+      throw err;
+    }
+
     if (migrationsApplied > 0) {
       logger.info({ count: migrationsApplied }, 'Database migrations applied successfully');
       opLogger.success(opId, { migrationsApplied });

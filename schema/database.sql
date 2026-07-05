@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS quotes (
   min_out_sell TEXT,                    -- Minimum output for sell
   min_out_buy TEXT,                     -- Minimum output for buy
   route_info TEXT,                      -- JSON: Jupiter route details (legacy)
+  suspect INTEGER DEFAULT 0,            -- 1 = mid deviates >0.4% from both neighbors (despike flag; exclude from fitting)
   created_at INTEGER DEFAULT (strftime('%s', 'now') * 1000)
 );
 
@@ -206,9 +207,10 @@ CREATE TABLE IF NOT EXISTS algorithm_executions (
   slice_notional REAL NOT NULL,         -- Per-slice notional
 
   -- Results
-  orders_executed INTEGER DEFAULT 0,    -- Actual orders executed
+  orders_executed INTEGER DEFAULT 0,    -- Orders EMITTED by the algorithm (post-edge-gate, BEFORE runner gates)
   total_volume REAL DEFAULT 0,          -- Total volume traded
   error_message TEXT,                   -- Error if any
+  blocked_by TEXT,                      -- Gate that stopped this loop from trading (NULL = traded / pre-column)
 
   created_at INTEGER DEFAULT (strftime('%s', 'now') * 1000)
 );
@@ -382,3 +384,17 @@ VALUES (
   'Database schema initialized',
   'database'
 );
+
+-- =============================================================================
+-- Shadow EMAs: candidate window lengths logged alongside the live EMA for the
+-- pre-registered window comparison. Separate from ema_history because its
+-- readers take the latest row without filtering window_seconds.
+-- =============================================================================
+CREATE TABLE IF NOT EXISTS ema_shadow (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  timestamp INTEGER NOT NULL,
+  window_seconds INTEGER NOT NULL,
+  ema_value REAL NOT NULL,
+  created_at INTEGER DEFAULT (strftime('%s', 'now') * 1000)
+);
+CREATE INDEX IF NOT EXISTS idx_ema_shadow_window_ts ON ema_shadow(window_seconds, timestamp DESC);
