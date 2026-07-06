@@ -1090,10 +1090,14 @@ class TradingRunnerService {
 
     logger.info({ position, notionalUsdc: notionalUsdc.toFixed(2) }, 'Flatten mode: selling position');
 
+    // Consume the worst cost basis first: if the unwind is interrupted, the
+    // inventory left behind is the cheapest (least under water), not the
+    // deepest-loss lots.
     const result = await this.trader.executeTrade({
       side: 'SELL',
       notionalUsdc,
       bypassMinSize: notionalUsdc < this.config.execution.min_trade_usdc,
+      lotSelection: { mode: 'highest-cost-first' },
     });
 
     this.recordTradeOutcome(result.success);
@@ -1164,10 +1168,16 @@ class TradingRunnerService {
       'Stop-loss: cutting deepest-loss lot'
     );
 
+    // lotSelection is REQUIRED here: without it the trader consumes lots
+    // cheapest-cost-first, selling the shallowest-loss lots while the
+    // breaching lot stays open — the stop then re-fires every loop and
+    // cascades through the entire book (the 2026-07-04 incident).
+    // highest-cost-first consumes the deepest-loss (breaching) lot itself.
     const result = await this.trader.executeTrade({
       side: 'SELL',
       notionalUsdc,
       bypassMinSize: notionalUsdc < this.config.execution.min_trade_usdc,
+      lotSelection: { mode: 'highest-cost-first' },
     });
 
     this.recordTradeOutcome(result.success);

@@ -68,14 +68,20 @@ export interface Realization {
 
 /**
  * How reduceLots picks which lots a SELL fill consumes.
- * - 'cheapest-first': lowest avg_cost_per_base first (historical behavior;
- *   used by flatten mode, which may sell anything).
+ * - 'cheapest-first': lowest avg_cost_per_base first (historical behavior,
+ *   and the DEFAULT when no selection is given).
  * - 'sellable-highest-cost-first': ONLY lots passing the profit gate at the
  *   given price, most expensive first — sells the priciest lot that is still
  *   profitable, minimizing the cost basis left at risk.
+ * - 'highest-cost-first': no profit filter, highest cost basis first. The
+ *   stop-loss and flatten paths MUST use this: a loss-cutting sell has to
+ *   consume the breaching (deepest-loss) lot. The cheapest-first default is
+ *   never correct there — it realizes losses on shallow lots while leaving
+ *   the breaching lot open, re-triggering the stop every loop until the
+ *   entire book is liquidated.
  */
 export interface LotSelection {
-  mode: 'cheapest-first' | 'sellable-highest-cost-first';
+  mode: 'cheapest-first' | 'sellable-highest-cost-first' | 'highest-cost-first';
   /** Profit gate: minimum profit over cost basis, percent (sellable mode) */
   minExitProfitPct?: number;
   /** Profit gate: fee allowance, percent of notional (sellable mode) */
@@ -194,7 +200,7 @@ export class PositionManager {
                 INNER JOIN fills f ON l.opened_fill_id = f.id
                 WHERE l.status IN ('OPEN', 'PARTIAL')
                   AND f.simulated = ?
-                ORDER BY l.avg_cost_per_base ASC
+                ORDER BY l.avg_cost_per_base ${lotSelection?.mode === 'highest-cost-first' ? 'DESC' : 'ASC'}
               `)
               .all(this.simulationMode ? 1 : 0) as Lot[]);
 

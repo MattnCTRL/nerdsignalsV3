@@ -32,12 +32,15 @@ export function clearOldErrors(maxAgeMs: number = 300000): void {
     const db = getDatabase();
     const cutoffTime = Date.now() - maxAgeMs;
 
-    // Clear old errors from events table
-    const eventsDeleted = db.prepare(`
-      DELETE FROM events
-      WHERE severity IN ('ERROR', 'WARN')
-        AND timestamp < ?
-    `).run(cutoffTime);
+    // The events table is NOT cleaned here. It is the operational audit
+    // trail: STOP_LOSS_EXIT, CIRCUIT_BREAKER_*, SIM_RESET (which anchors the
+    // MTM breaker's era), reconciliation halts — all WARN/ERROR severity.
+    // A previous version deleted WARN/ERROR events older than 5 minutes,
+    // which silently destroyed the record of every stop-loss and breaker
+    // trip (the 2026-07-04 stop-loss cascade left zero events). Every reader
+    // of events already windows its queries; long-term growth is handled by
+    // the database retention policy, not by this monitor.
+    const eventsDeleted = { changes: 0 };
 
     // Clear old errors from errors table
     let errorsDeleted = { changes: 0 };

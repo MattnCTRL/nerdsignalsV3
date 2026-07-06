@@ -598,6 +598,9 @@ describe('TradingRunnerService.executeTradingLoop', () => {
     expect(h.executeTradeCalls).toHaveLength(1);
     expect(h.executeTradeCalls[0]!.side).toBe('SELL');
     expect(h.executeTradeCalls[0]!.notionalUsdc).toBeCloseTo(75, 6);
+    // Worst cost basis first: an interrupted unwind must leave the cheapest
+    // inventory behind, not the deepest-loss lots
+    expect(h.executeTradeCalls[0]!.lotSelection).toEqual({ mode: 'highest-cost-first' });
     // The sell unwound the whole position, so flatten completes and clears
     expect(loadState().flatten_mode).toBe(false);
   });
@@ -1078,6 +1081,11 @@ describe('Overnight failure replay (profit-aware trading)', () => {
     expect(h.executeTradeCalls[0]!.side).toBe('SELL');
     // Deepest-loss lot = highest cost (83.4): notional = min(1.2 * 81.3, 100)
     expect(h.executeTradeCalls[0]!.notionalUsdc).toBeCloseTo(LOT_QTY_SOL * 81.3, 6);
+    // The sell MUST consume the breaching lot itself. Without this selection
+    // the trader consumes cheapest-first: the shallow lots get sold at a
+    // loss, the breaching lot stays open, and the stop re-fires every loop
+    // until the entire book is liquidated (the 2026-07-04 incident).
+    expect(h.executeTradeCalls[0]!.lotSelection).toEqual({ mode: 'highest-cost-first' });
 
     const events = h.db
       .prepare("SELECT data FROM events WHERE event_type = 'STOP_LOSS_EXIT'")

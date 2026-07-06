@@ -211,6 +211,29 @@ describe('PositionManager.reduceLots lot selection', () => {
     expect(getLot(dear).qty_remaining).toBeCloseTo(0.5, 9);
   });
 
+  it('highest-cost-first consumes the deepest-loss (breaching) lot, leaving shallow lots open — 2026-07-04 stop-loss regression', () => {
+    // Reproduces the incident book: the 82.28 lot breaches the -2% stop at
+    // price 80.55; the shallower lots must NOT be consumed. The old default
+    // (cheapest-first) sold the 80.90 lot instead, left the breaching lot
+    // open, and re-triggered the stop every loop until the whole book was
+    // liquidated at a loss.
+    const pm = new PositionManager(true);
+    const shallow = seedLot({ qty: 0.61, cost: 80.9 });
+    const middle = seedLot({ qty: 0.61, cost: 82.0 });
+    const breaching = seedLot({ qty: 0.61, cost: 82.28 }); // -2.1% at 80.55
+    const sellFill = seedSellFill(0.61, 80.55); // one lot's worth
+
+    const realizations = pm.reduceLots(sellFill, 80.55, { mode: 'highest-cost-first' });
+
+    // Exactly the breaching lot is consumed, nothing else
+    expect(realizations.map((r) => r.lot_id)).toEqual([breaching]);
+    expect(getLot(breaching).status).toBe('CLOSED');
+    expect(getLot(middle).status).toBe('OPEN');
+    expect(getLot(middle).qty_remaining).toBeCloseTo(0.61, 9);
+    expect(getLot(shallow).status).toBe('OPEN');
+    expect(getLot(shallow).qty_remaining).toBeCloseTo(0.61, 9);
+  });
+
   it('sellable-highest-cost-first consumes ONLY profit-gate-passing lots, priciest first', () => {
     const pm = new PositionManager(true);
     const cheap = seedLot({ qty: 1, cost: 100 });
