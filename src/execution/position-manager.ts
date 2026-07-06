@@ -13,6 +13,15 @@ const logger = getLogger('position-manager');
 const OVERSOLD_DUST_SOL = 0.001;
 
 /**
+ * Below this remaining quantity (1 lamport) a lot is fully consumed: binary
+ * float subtraction of a multi-fill consumption rarely cancels to exactly 0
+ * (e.g. 0.607665693 - 0.565172623 - 0.04249307 leaves ~3.5e-16). An
+ * exact-zero close check stranded such residues as phantom PARTIAL lots that
+ * linger in the open-lots list forever (lot 2071, 2026-07-04).
+ */
+const QTY_EPSILON_SOL = 1e-9;
+
+/**
  * Lots with less than this quantity remaining are dust: residue of a
  * value-capped sell against an appreciated lot. Dust must not anchor the
  * entry-spacing gate, count toward max_open_lots, or trigger stop-loss
@@ -251,10 +260,15 @@ export class PositionManager {
           hold_duration_seconds: holdDuration,
         });
 
-        // Update lot
-        const newQtyRemaining = lot.qty_remaining - qtyToSell;
-        const newStatus = newQtyRemaining === 0 ? 'CLOSED' : 'PARTIAL';
-        const closedAt = newStatus === 'CLOSED' ? fill.timestamp : null;
+        // Update lot. A remainder below QTY_EPSILON_SOL is float residue of
+        // full consumption, not real inventory — close the lot and store an
+        // exact 0 (an exact-zero equality check here stranded phantom
+        // PARTIAL lots with ~1e-16 remaining).
+        const rawRemaining = lot.qty_remaining - qtyToSell;
+        const fullyConsumed = rawRemaining < QTY_EPSILON_SOL;
+        const newQtyRemaining = fullyConsumed ? 0 : rawRemaining;
+        const newStatus = fullyConsumed ? 'CLOSED' : 'PARTIAL';
+        const closedAt = fullyConsumed ? fill.timestamp : null;
 
         const updateLotStmt = db.prepare(`
           UPDATE lots
@@ -358,6 +372,59 @@ export class PositionManager {
   /**
    * Get all open lots
    */
+  /**
+   * Self-heal phantom lots: close any OPEN/PARTIAL lot (current mode) whose
+   * remaining quantity is below QTY_EPSILON_SOL — float residue of a full
+   * consumption stranded by the old exact-zero close check. Idempotent;
+   * called at engine startup so historical phantoms clear without anyone
+   * hand-editing the live database. Returns the number closed.
+   */
+  closeResidualLots(): number {
+    try {
+      const db = getDatabase();
+      const residual = db
+        .prepare(`
+          SELECT l.id, l.qty_remaining FROM lots l
+          INNER JOIN fills f ON l.opened_fill_id = f.id
+          WHERE l.status IN ('OPEN', 'PARTIAL')
+            AND l.qty_remaining < ?
+            AND f.simulated = ?
+        `)
+        .all(QTY_EPSILON_SOL, this.simulationMode ? 1 : 0) as Array<{
+        id: number;
+        qty_remaining: number;
+      }>;
+
+      if (residual.length === 0) return 0;
+
+      const close = db.prepare(
+        `UPDATE lots SET qty_remaining = 0, status = 'CLOSED', closed_at = ? WHERE id = ?`
+      );
+      const logStmt = db.prepare(
+        `INSERT INTO events (timestamp, event_type, severity, message, data, service)
+         VALUES (?, 'LOT_RESIDUE_CLOSED', 'WARN', ?, ?, 'position-manager')`
+      );
+
+      for (const lot of residual) {
+        close.run(Date.now(), lot.id);
+        logger.warn(
+          { lotId: lot.id, residue: lot.qty_remaining },
+          'Closed phantom lot: float residue of a fully consumed lot'
+        );
+        logStmt.run(
+          Date.now(),
+          `Lot ${lot.id} closed: residue ${lot.qty_remaining} SOL is float noise, not inventory`,
+          JSON.stringify({ lot_id: lot.id, residue: lot.qty_remaining })
+        );
+      }
+
+      return residual.length;
+    } catch (error) {
+      logger.error({ error }, 'Failed to close residual lots');
+      return 0;
+    }
+  }
+
   getOpenLots(): Lot[] {
     const db = getDatabase();
 

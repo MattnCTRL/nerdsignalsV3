@@ -211,6 +211,54 @@ describe('PositionManager.reduceLots lot selection', () => {
     expect(getLot(dear).qty_remaining).toBeCloseTo(0.5, 9);
   });
 
+  it('closes a lot fully consumed across two fills despite float residue — lot 2071 phantom regression', () => {
+    // The incident numbers: 0.607665693 - 0.565172623 - 0.04249307 leaves
+    // ~3.5e-16 in binary. The old exact-zero check kept the lot PARTIAL
+    // forever; the epsilon close must mark it CLOSED with exactly 0 left.
+    const pm = new PositionManager(true);
+    const lot = seedLot({ qty: 0.607665693, cost: 82.2820846659184 });
+
+    const firstSell = seedSellFill(0.565172623, 80.6);
+    pm.reduceLots(firstSell, 80.6, { mode: 'highest-cost-first' });
+    expect(getLot(lot).status).toBe('PARTIAL');
+
+    const secondSell = seedSellFill(0.04249307, 80.53);
+    pm.reduceLots(secondSell, 80.53, { mode: 'highest-cost-first' });
+
+    expect(getLot(lot).status).toBe('CLOSED');
+    expect(getLot(lot).qty_remaining).toBe(0);
+  });
+
+  it('closeResidualLots heals stranded phantom lots and leaves real inventory alone', () => {
+    const pm = new PositionManager(true);
+    const phantom = seedLot({ qty: 0.6, cost: 82.28, status: 'PARTIAL', qtyRemaining: 3.5e-16 });
+    const real = seedLot({ qty: 0.61, cost: 81.71 });
+    const liveModePhantom = seedLot({
+      qty: 0.5,
+      cost: 80,
+      status: 'PARTIAL',
+      qtyRemaining: 1e-12,
+      simulated: 0,
+    });
+
+    const healed = pm.closeResidualLots();
+
+    expect(healed).toBe(1);
+    expect(getLot(phantom).status).toBe('CLOSED');
+    expect(getLot(phantom).qty_remaining).toBe(0);
+    expect(getLot(real).status).toBe('OPEN');
+    expect(getLot(real).qty_remaining).toBeCloseTo(0.61, 9);
+    // Other mode untouched (a sim-mode engine must not edit live lots)
+    expect(getLot(liveModePhantom).status).toBe('PARTIAL');
+
+    const events = db
+      .prepare("SELECT COUNT(*) AS n FROM events WHERE event_type = 'LOT_RESIDUE_CLOSED'")
+      .get() as { n: number };
+    expect(events.n).toBe(1);
+    // Idempotent: a second pass finds nothing
+    expect(pm.closeResidualLots()).toBe(0);
+  });
+
   it('highest-cost-first consumes the deepest-loss (breaching) lot, leaving shallow lots open — 2026-07-04 stop-loss regression', () => {
     // Reproduces the incident book: the 82.28 lot breaches the -2% stop at
     // price 80.55; the shallower lots must NOT be consumed. The old default

@@ -159,6 +159,13 @@ class TradingRunnerService {
     this.positionManager = positionManager;
     this.trader = trader;
 
+    // Self-heal phantom lots stranded by the old exact-zero close check
+    // (float residue kept fully-consumed lots PARTIAL forever).
+    const healed = this.positionManager.closeResidualLots();
+    if (healed > 0) {
+      logger.warn({ healed }, 'Closed residual phantom lots at startup');
+    }
+
     logger.info({
       simulationMode: this.simulationMode
     }, 'Trading Runner Service initialized');
