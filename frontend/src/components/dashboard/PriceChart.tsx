@@ -162,24 +162,6 @@ export function PriceChart() {
             <div className="text-xl font-bold text-green-400">${currentPrice.toFixed(2)}</div>
           </div>
         )}
-        {visibleFills.length > 0 && (
-          <div className="px-4 py-2 rounded-lg bg-gray-900/80 backdrop-blur-xl border border-gray-500/30 flex items-center gap-3">
-            <span className="flex items-center gap-1.5 text-xs text-gray-300">
-              <span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: BUY_COLOR }} />
-              buy
-            </span>
-            <span className="flex items-center gap-1.5 text-xs text-gray-300">
-              <span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: SELL_COLOR }} />
-              sell
-            </span>
-            <span
-              className="text-xs text-gray-500"
-              title="Tracer lines connect a lot's buy to its sell; the slope is the gain trajectory"
-            >
-              ─ lot trace
-            </span>
-          </div>
-        )}
       </div>
 
       <ResponsiveContainer width="100%" height="100%">
