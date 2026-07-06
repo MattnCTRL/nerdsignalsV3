@@ -406,6 +406,104 @@ export function createTradesRouter(): Router {
   });
 
   /**
+   * GET /api/trades/chart-markers?since_ms=...
+   * Buy/sell markers and lot buy->sell tracer segments for the price chart.
+   *
+   * - fills: every fill in the window (timestamp, side, price) — plotted as
+   *   green (BUY) / red (SELL) dots.
+   * - traces: one segment per realization, from the lot's opening BUY fill
+   *   to the SELL fill that realized it, with NET P&L — the segment's slope
+   *   is the gain trajectory. A trace is included when its SELL is inside
+   *   the window (the buy end may predate it; the client clips).
+   *
+   * Dust realizations (< $1 notional) are skipped: the dust-overshoot path
+   * creates near-zero slivers that would draw duplicate tracer lines.
+   *
+   * NOTE: registered before /:id — a literal path after that catch-all
+   * would never match.
+   */
+  router.get('/chart-markers', (req: Request, res: Response) => {
+    try {
+      const sinceMs = req.query.since_ms
+        ? parseInt(req.query.since_ms as string)
+        : Date.now() - 6 * 3600_000;
+
+      if (!Number.isFinite(sinceMs) || sinceMs < 0) {
+        res.status(400).json({
+          success: false,
+          error: 'since_ms must be a non-negative epoch-ms integer',
+          timestamp: Date.now(),
+        });
+        return;
+      }
+
+      const simulatedFilter = resolveSimulatedFilter(req);
+      if ('error' in simulatedFilter) {
+        res.status(400).json({
+          success: false,
+          error: simulatedFilter.error,
+          timestamp: Date.now(),
+        });
+        return;
+      }
+
+      const db = getDatabase();
+      const simWhere = simulatedFilter.filter !== null ? 'AND f.simulated = ?' : '';
+      const simParams = simulatedFilter.filter !== null ? [simulatedFilter.filter] : [];
+
+      const fills = db
+        .prepare(
+          `SELECT f.timestamp, f.side, f.price
+           FROM fills f
+           WHERE f.timestamp >= ? ${simWhere}
+           ORDER BY f.timestamp ASC`
+        )
+        .all(sinceMs, ...simParams) as Array<{ timestamp: number; side: string; price: number }>;
+
+      const traceSimWhere = simulatedFilter.filter !== null ? 'AND sf.simulated = ?' : '';
+      const traces = db
+        .prepare(
+          `SELECT
+             bf.timestamp AS buy_ts,
+             bf.price     AS buy_price,
+             sf.timestamp AS sell_ts,
+             sf.price     AS sell_price,
+             r.qty_sold   AS qty,
+             (${NET_PNL_SQL}) AS pnl_net
+           FROM realizations r
+           INNER JOIN fills sf ON sf.id = r.sell_fill_id
+           INNER JOIN lots l   ON l.id = r.lot_id
+           INNER JOIN fills bf ON bf.id = l.opened_fill_id
+           WHERE sf.timestamp >= ?
+             AND r.qty_sold * sf.price >= 1.0
+             ${traceSimWhere}
+           ORDER BY sf.timestamp ASC`
+        )
+        .all(sinceMs, ...simParams) as Array<{
+        buy_ts: number;
+        buy_price: number;
+        sell_ts: number;
+        sell_price: number;
+        qty: number;
+        pnl_net: number;
+      }>;
+
+      res.json({
+        success: true,
+        data: { fills, traces },
+        timestamp: Date.now(),
+      });
+    } catch (error) {
+      logger.error({ error }, 'Failed to get chart markers');
+      res.status(500).json({
+        success: false,
+        error: 'Failed to retrieve chart markers',
+        timestamp: Date.now(),
+      });
+    }
+  });
+
+  /**
    * GET /api/trades/:id
    * Get specific trade by ID
    */
