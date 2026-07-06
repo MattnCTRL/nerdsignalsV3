@@ -249,6 +249,10 @@ function makeTestConfig(): any {
   config.risk.circuit_breakers.min_balance_sol = 0.1;
   config.risk.circuit_breakers.min_balance_usdc = 100;
   config.risk.circuit_breakers.max_mtm_drawdown_usdc = 10_000;
+  config.risk.circuit_breakers.max_mtm_flatten_usdc = 10_000;
+  // Legacy tests seed no ema_shadow data and hold lots — the regime gate
+  // would fail closed and block their BUYs. Gate-specific tests re-enable it.
+  config.risk.entry_regime_gate = false;
   config.risk.reconciliation.enabled = true;
   config.risk.reconciliation.interval_loops = 5;
   config.risk.reconciliation.tolerance_sol = 0.02;
@@ -338,6 +342,15 @@ function seedOpenLot(qtySol: number, costPerSol: number, simulated: number = 1):
        VALUES (?, ?, ?, ?, ?, ?, 'OPEN')`
     )
     .run(fill.lastInsertRowid, ts, qtySol * costPerSol, qtySol, qtySol, costPerSol);
+}
+
+/** Seed 4800s shadow EMA rows at the given ages (ms before now). */
+function seedShadowEma(rows: Array<{ agoMs: number; value: number }>): void {
+  const now = Date.now();
+  const stmt = h.db.prepare(
+    'INSERT INTO ema_shadow (timestamp, window_seconds, ema_value) VALUES (?, 4800, ?)'
+  );
+  for (const r of rows) stmt.run(now - r.agoMs, r.value);
 }
 
 /**
@@ -1121,6 +1134,118 @@ describe('Overnight failure replay (profit-aware trading)', () => {
 
     expect(h.executeTradeCalls).toHaveLength(1);
     expect(h.executeTradeCalls[0]!.side).toBe('BUY');
+  });
+
+  it('regime gate blocks BUYs while the 4800s shadow EMA is falling', async () => {
+    seedMarket({ price: 82.1 });
+    seedOpenLot(LOT_QTY_SOL, 82.31); // spacing satisfied at 82.10 (see test above)
+    h.config.risk.entry_regime_gate = true;
+    seedShadowEma([
+      { agoMs: 10_000, value: 81.0 }, // now
+      { agoMs: 1_800_000, value: 81.5 }, // 30m ago — higher => falling
+    ]);
+    h.makeAlgoOutput = (inputs: any) => buildAlgoOutput(inputs, { side: 'BUY', notional: 50 });
+    const service = makeService();
+
+    await service.executeTradingLoop();
+
+    expect(h.executeTradeCalls).toHaveLength(0);
+    const row = h.db
+      .prepare('SELECT blocked_by FROM algorithm_executions ORDER BY id DESC LIMIT 1')
+      .get() as { blocked_by: string | null };
+    expect(row.blocked_by).toMatch(/^regime_gate/);
+  });
+
+  it('regime gate allows BUYs while the 4800s shadow EMA is rising', async () => {
+    seedMarket({ price: 82.1 });
+    seedOpenLot(LOT_QTY_SOL, 82.31);
+    h.config.risk.entry_regime_gate = true;
+    seedShadowEma([
+      { agoMs: 10_000, value: 81.5 },
+      { agoMs: 1_800_000, value: 81.0 }, // rising
+    ]);
+    h.makeAlgoOutput = (inputs: any) => buildAlgoOutput(inputs, { side: 'BUY', notional: 50 });
+    const service = makeService();
+
+    await service.executeTradingLoop();
+
+    expect(h.executeTradeCalls).toHaveLength(1);
+    expect(h.executeTradeCalls[0]!.side).toBe('BUY');
+  });
+
+  it('regime gate fails CLOSED with open inventory when shadow data is missing, OPEN when flat', async () => {
+    // Open lots + no shadow rows => block (never add to a book whose trend is unknown)
+    seedMarket({ price: 82.1 });
+    seedOpenLot(LOT_QTY_SOL, 82.31);
+    h.config.risk.entry_regime_gate = true;
+    h.makeAlgoOutput = (inputs: any) => buildAlgoOutput(inputs, { side: 'BUY', notional: 50 });
+    let service = makeService();
+    await service.executeTradingLoop();
+    expect(h.executeTradeCalls).toHaveLength(0);
+
+    // Flat book + no shadow rows => fail open (first lot is the smallest risk unit)
+    h.db.prepare('DELETE FROM lots').run();
+    h.db.prepare('DELETE FROM fills').run(); // also clears cooldown
+    h.executeTradeCalls = [];
+    service = makeService();
+    await service.executeTradingLoop();
+    expect(h.executeTradeCalls).toHaveLength(1);
+    expect(h.executeTradeCalls[0]!.side).toBe('BUY');
+  });
+
+  it('crash backstop force-flattens the book when MTM breaches -max_mtm_flatten_usdc', async () => {
+    seedMarket({ price: 81.3 });
+    // 3 lots deep underwater: 3 x 1.2 x (81.3 - 125) ~= -157 MTM, limit 25
+    seedOpenLot(LOT_QTY_SOL, 125);
+    seedOpenLot(LOT_QTY_SOL, 124);
+    seedOpenLot(LOT_QTY_SOL, 123);
+    h.config.risk.circuit_breakers.max_mtm_flatten_usdc = 25;
+    h.makeAlgoOutput = (inputs: any) => buildAlgoOutput(inputs, { side: 'BUY', notional: 50 });
+    const service = makeService();
+
+    await service.executeTradingLoop();
+
+    // Loop dedicated to the unwind: no algorithm run, one flatten SELL,
+    // consuming the worst cost basis first
+    expect(h.algoCalls).toHaveLength(0);
+    expect(h.executeTradeCalls).toHaveLength(1);
+    expect(h.executeTradeCalls[0]!.side).toBe('SELL');
+    expect(h.executeTradeCalls[0]!.lotSelection).toEqual({ mode: 'highest-cost-first' });
+    // Book bigger than max_trade_usdc => unwind continues on later loops
+    expect(loadState().flatten_mode).toBe(true);
+
+    const events = h.db
+      .prepare("SELECT COUNT(*) AS n FROM events WHERE event_type = 'CIRCUIT_BREAKER_MTM_FLATTEN'")
+      .get() as { n: number };
+    expect(events.n).toBe(1);
+  });
+
+  it('crash backstop stays quiet while MTM is above the limit', async () => {
+    seedMarket({ price: 81.3 });
+    seedOpenLot(LOT_QTY_SOL, 82.0); // mildly underwater: ~-$0.84 MTM
+    h.config.risk.circuit_breakers.max_mtm_flatten_usdc = 25;
+    h.makeAlgoOutput = (inputs: any) => buildAlgoOutput(inputs, { side: 'BUY', notional: 50 });
+    const service = makeService();
+
+    await service.executeTradingLoop();
+
+    expect(loadState().flatten_mode).not.toBe(true);
+    expect(h.algoCalls).toHaveLength(1); // normal loop proceeded
+  });
+
+  it('a tripped realized-loss breaker no longer blocks exposure-reducing SELLs', async () => {
+    seedMarket({ price: 81.3 });
+    // Hourly net loss -510 <= -500 limit (would block a BUY)
+    seedLossHistory(-450, 30);
+    // A profitable sellable lot: cost 79 at price 81.3 clears the profit gate
+    seedOpenLot(LOT_QTY_SOL, 79.0);
+    h.makeAlgoOutput = (inputs: any) => buildAlgoOutput(inputs, { side: 'SELL', notional: 50 });
+    const service = makeService();
+
+    await service.executeTradingLoop();
+
+    expect(h.executeTradeCalls).toHaveLength(1);
+    expect(h.executeTradeCalls[0]!.side).toBe('SELL');
   });
 
   it('blocks a BUY once max_open_lots lots are open', async () => {

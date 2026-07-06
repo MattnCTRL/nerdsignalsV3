@@ -121,6 +121,12 @@ export const RiskConfigSchema = z.object({
     .nonnegative()
     .default(0.25)
     .describe('Percent below the cheapest open lot cost required before adding another lot'),
+  entry_regime_gate: z
+    .boolean()
+    .default(true)
+    .describe(
+      'Block new BUYs while the long (4800s) shadow EMA is falling (lower than 30 minutes ago). Prevents the entry ladder from forming inside a down-drift — the failure mode where spaced dip-buys stack correlated lots that later stop out together. Buys-only; never blocks exits.'
+    ),
   circuit_breakers: z.object({
     max_loss_per_hour_usdc: z.number().positive(),
     max_loss_per_day_usdc: z.number().positive(),
@@ -132,6 +138,13 @@ export const RiskConfigSchema = z.object({
       .optional()
       .describe(
         'Block new BUYs when total mark-to-market P&L (realized net of fees + unrealized on open lots) falls below -N USDC. The realized-loss breakers cannot see losses warehoused as underwater inventory; this one can. Omit to disable.'
+      ),
+    max_mtm_flatten_usdc: z
+      .number()
+      .positive()
+      .optional()
+      .describe(
+        'Book-level crash backstop: when total mark-to-market P&L falls below -N USDC, set flatten mode and unwind the ENTIRE book (the only automatic seller besides the per-lot stop). Must be set beyond max_mtm_drawdown_usdc so buys stop before flattening starts. Omit to disable.'
       ),
   }),
   reconciliation: z

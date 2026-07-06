@@ -667,6 +667,48 @@ class TradingRunnerService {
         }
       }
 
+      // ── 4.5 Book-level crash backstop ─────────────────────────────────────
+      // When total MTM (era-scoped realized net of fees + unrealized) breaches
+      // -max_mtm_flatten_usdc, force-flatten the ENTIRE book. This is the only
+      // automatic whole-book seller: the -$15 MTM breaker only blocks BUYs and
+      // the per-lot stop (now crash-only at 4%) drains one lot per cooldown.
+      // Placement matters and is deliberate: BEFORE the flatten check (so the
+      // flatten it sets runs this same loop) and BEFORE the stop-loss step
+      // (which dedicates the loop whenever any lot breaches — a check placed
+      // after it would be unreachable during the exact cascade it exists for).
+      // Latch story: flatten_mode self-clears once flat; re-entry then stays
+      // blocked by the max_mtm_drawdown_usdc BUY-block until the operator
+      // resets the sim era (sim) or intervenes (live).
+      const mtmFlattenLimit = this.config.risk.circuit_breakers.max_mtm_flatten_usdc;
+      if (
+        mtmFlattenLimit != null &&
+        mtmFlattenLimit > 0 &&
+        state.flatten_mode !== true
+      ) {
+        const summaryForBackstop = this.positionManager.getPositionSummary(marketState.price);
+        if (summaryForBackstop.totalQty > FLAT_POSITION_SOL) {
+          const eraStartMs = this.simulationMode ? this.getSimEraStartMs() : 0;
+          const mtmTotal =
+            this.getRealizedPnlNetOfFees(eraStartMs) + summaryForBackstop.unrealizedPnL;
+          if (mtmTotal <= -mtmFlattenLimit) {
+            const message =
+              `Crash backstop: book MTM ${mtmTotal.toFixed(2)} USDC breached -${mtmFlattenLimit} — ` +
+              'forcing full flatten';
+            logger.error(
+              { mtmTotal, unrealized: summaryForBackstop.unrealizedPnL, limit: mtmFlattenLimit },
+              message
+            );
+            this.logEvent('CIRCUIT_BREAKER_MTM_FLATTEN', 'ERROR', message, {
+              mtm_total: mtmTotal,
+              unrealized: summaryForBackstop.unrealizedPnL,
+              limit: mtmFlattenLimit,
+            });
+            setFlattenMode(true);
+            state.flatten_mode = true; // act on it this same loop
+          }
+        }
+      }
+
       // ── 5. Flatten mode ───────────────────────────────────────────────────
       if (state.flatten_mode === true) {
         await this.runFlattenStep(marketState);
@@ -1222,7 +1264,84 @@ class TradingRunnerService {
    * lot (flat book) is always allowed. Returns false — with a debug log
    * naming the binding constraint — when the BUY must be skipped.
    */
+  /**
+   * Regime slope gate: is the long-horizon trend falling? Compares the 4800s
+   * shadow EMA now vs 30 minutes ago (threshold zero — nothing tuned). While
+   * falling, new BUYs are blocked so the entry ladder cannot form inside a
+   * down-drift: with 0.25% spacing, any drift leg deeper than ~1.25% would
+   * otherwise stack ~5 correlated lots that later breach the stop together
+   * (the Jul 5-6 ratchet: five stops in 36h erased ~39 average wins).
+   *
+   * Data comes from ema_shadow, written by the ema-calculator process every
+   * ~30s. Failure direction is chosen by inventory: with OPEN lots, missing/
+   * stale data blocks new buys (the safe direction — never add to a book we
+   * cannot see the trend for); with a flat book it fails open, since a
+   * single first lot is the strategy's smallest unit of risk.
+   *
+   * Returns null when buying is allowed, else the blocked_by reason.
+   */
+  private checkRegimeGate(openLotCount: number): string | null {
+    if (this.config.risk.entry_regime_gate === false) return null;
+
+    const WINDOW_SECONDS = 4800;
+    const LOOKBACK_MS = 1_800_000; // 30 minutes
+    const STALE_MS = 600_000; // newest row older than this = data unavailable
+    const TOLERANCE_MS = 300_000; // how far the lookback row may sit from target
+
+    try {
+      const db = getDatabase();
+      const now = Date.now();
+
+      const newest = db
+        .prepare(
+          'SELECT timestamp, ema_value FROM ema_shadow WHERE window_seconds = ? ORDER BY timestamp DESC LIMIT 1'
+        )
+        .get(WINDOW_SECONDS) as { timestamp: number; ema_value: number } | undefined;
+
+      const target = now - LOOKBACK_MS;
+      const past = db
+        .prepare(
+          `SELECT timestamp, ema_value FROM ema_shadow
+           WHERE window_seconds = ? AND timestamp BETWEEN ? AND ?
+           ORDER BY ABS(timestamp - ?) LIMIT 1`
+        )
+        .get(WINDOW_SECONDS, target - TOLERANCE_MS, target + TOLERANCE_MS, target) as
+        | { timestamp: number; ema_value: number }
+        | undefined;
+
+      if (!newest || now - newest.timestamp > STALE_MS || !past) {
+        if (openLotCount > 0) {
+          logger.warn(
+            { newestTs: newest?.timestamp ?? null, havePast: Boolean(past) },
+            'Regime gate: shadow EMA data missing/stale with open inventory — blocking new BUYs (fail closed)'
+          );
+          return 'regime_gate: shadow data stale';
+        }
+        return null; // flat book: fail open
+      }
+
+      if (newest.ema_value < past.ema_value) {
+        logger.debug(
+          { emaNow: newest.ema_value, ema30mAgo: past.ema_value },
+          'Regime gate: long EMA falling, blocking BUY'
+        );
+        return `regime_gate: EMA4800 falling (${newest.ema_value.toFixed(2)} < ${past.ema_value.toFixed(2)})`;
+      }
+
+      return null;
+    } catch (error) {
+      logger.warn({ error }, 'Regime gate check failed; failing open');
+      return null;
+    }
+  }
+
   private checkEntryGates(price: number, openLotCount: number): boolean {
+    const regimeBlock = this.checkRegimeGate(openLotCount);
+    if (regimeBlock !== null) {
+      this.loopBlockReason = regimeBlock;
+      return false;
+    }
+
     const maxOpenLots = this.config.risk.max_open_lots;
     if (openLotCount >= maxOpenLots) {
       logger.debug(
@@ -1566,9 +1685,11 @@ class TradingRunnerService {
     const breakers = this.config.risk.circuit_breakers;
     const now = Date.now();
 
-    // Circuit breaker: hourly realized loss (net of fees)
+    // Circuit breaker: hourly realized loss (net of fees). BUYs only: a
+    // tripped loss breaker must never block exposure-REDUCING sells — a
+    // distressed book has to be able to drain (profit-taking included).
     const hourlyPnl = this.getRealizedPnlNetOfFees(now - HOUR_MS);
-    if (hourlyPnl <= -breakers.max_loss_per_hour_usdc) {
+    if (increasesExposure && hourlyPnl <= -breakers.max_loss_per_hour_usdc) {
       const message = `Circuit breaker: hourly realized loss ${hourlyPnl.toFixed(2)} USDC exceeds limit ${breakers.max_loss_per_hour_usdc}`;
       logger.warn({ hourlyPnl }, message);
       this.logEvent('CIRCUIT_BREAKER_HOURLY_LOSS', 'ERROR', message, { hourly_pnl: hourlyPnl });
@@ -1576,9 +1697,9 @@ class TradingRunnerService {
       return false;
     }
 
-    // Circuit breaker: daily realized loss (net of fees)
+    // Circuit breaker: daily realized loss (net of fees). BUYs only (above).
     const dailyPnl = this.getRealizedPnlNetOfFees(now - DAY_MS);
-    if (dailyPnl <= -breakers.max_loss_per_day_usdc) {
+    if (increasesExposure && dailyPnl <= -breakers.max_loss_per_day_usdc) {
       const message = `Circuit breaker: daily realized loss ${dailyPnl.toFixed(2)} USDC exceeds limit ${breakers.max_loss_per_day_usdc}`;
       logger.warn({ dailyPnl }, message);
       this.logEvent('CIRCUIT_BREAKER_DAILY_LOSS', 'ERROR', message, { daily_pnl: dailyPnl });

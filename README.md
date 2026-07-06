@@ -51,10 +51,22 @@ dashboard (`frontend/`) proxies `/api` and `/ws` to the API server.
   cost basis plus fees by at least `risk.min_exit_profit_pct`, most expensive
   lot first. When no lot is sellable at a profit, the engine does not sell —
   a falling moving average can never trigger loss-locking sells.
-- **Per-lot stop-loss.** When a lot falls `risk.stop_loss_pct` below its cost
-  basis, the deepest-loss lot is cut first, logged as a `STOP_LOSS_EXIT`
-  event. The stop-loss and an operator-initiated flatten are the only paths
-  allowed to sell at a loss.
+- **Crash-only stop-loss.** `risk.stop_loss_pct` is sized as disaster
+  insurance (default 4%), deliberately OUTSIDE the pair's ordinary
+  mean-reversion band — a tight stop on a mean-reversion book sells exactly
+  when expected value is highest and bleeds wins away. When it fires, the
+  deepest-loss lot is cut first, logged as `STOP_LOSS_EXIT`. Loss-selling is
+  allowed only here, in flatten mode, and in the crash backstop below.
+- **Regime gate on entries.** New BUYs are blocked while the long (4800s)
+  shadow EMA is below its value 30 minutes ago (`risk.entry_regime_gate`).
+  This prevents the ratchet failure mode: spaced dip-buys laddering
+  correlated lots into one down-drift that later stop out together. Exits
+  are never blocked; with open inventory the gate fails closed when trend
+  data is missing.
+- **Book-level crash backstop.** When total mark-to-market P&L breaches
+  `-risk.circuit_breakers.max_mtm_flatten_usdc`, the engine force-flattens
+  the entire book — the only automatic whole-book seller. It runs before the
+  stop-loss step so a stop cascade cannot starve it.
 - **Bounded averaging down.** A BUY that adds to an existing position
   requires the price to sit at least `risk.entry_spacing_pct` below the
   cheapest open lot's cost, and open lots are capped at `risk.max_open_lots`.
@@ -68,7 +80,9 @@ dashboard (`frontend/`) proxies `/api` and `/ws` to the API server.
   mode); divergence beyond tolerance pauses trading and stays paused until an
   operator explicitly acknowledges the halt.
 - **Circuit breakers.** Hourly/daily realized-loss limits (net of fees) and
-  minimum-balance floors stop trading before losses compound. An optional
+  minimum-balance floors stop new BUYs before losses compound
+  (exposure-reducing sells are never blocked — a distressed book can always
+  drain). An optional
   mark-to-market breaker (`risk.circuit_breakers.max_mtm_drawdown_usdc`)
   additionally blocks new BUYs when realized + unrealized P&L falls below
   the limit — realized-only breakers cannot see losses warehoused as

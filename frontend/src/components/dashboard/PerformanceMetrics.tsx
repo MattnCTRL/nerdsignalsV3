@@ -109,6 +109,13 @@ function humanizeGate(blockedBy: string | null | undefined): {
       color: 'cyan',
     };
   }
+  if (blockedBy.startsWith('regime_gate')) {
+    return {
+      label: 'REGIME GATE',
+      detail: blockedBy.split(':').slice(1).join(':').trim() || 'downtrend — buys paused',
+      color: 'amber',
+    };
+  }
   const map: Record<string, { label: string; color: CardColor }> = {
     no_signal: { label: 'NO SIGNAL', color: 'gray' },
     profit_gate: { label: 'PROFIT GATE', color: 'purple' },
