@@ -25,17 +25,40 @@ export function ControlSidebar() {
   const queryClient = useQueryClient();
   const [showCountdown, setShowCountdown] = useState(false);
   const [targetValue, setTargetValue] = useState('');
+  const [startError, setStartError] = useState<string | null>(null);
+  // Halt reason captured from a 409 refusal (the state poll also carries it;
+  // this covers the gap until the next poll)
+  const [haltFrom409, setHaltFrom409] = useState<string | null>(null);
+
+  // A latched safety halt (reconciliation divergence, trade-failure breaker)
+  // survives restarts and makes /start-trading answer 409 until the operator
+  // explicitly acknowledges it. It MUST be visible — a silent revert of the
+  // Start button reads as "broken" instead of "halted for a reason".
+  const haltReason = (systemState as any)?.halt_reason ?? haltFrom409;
 
   const startMutation = useMutation({
-    mutationFn: () => controlAPI.startTrading({ reason: 'Manual start' }),
+    mutationFn: (opts?: { acknowledgeHalt?: boolean }) =>
+      controlAPI.startTrading({
+        reason: opts?.acknowledgeHalt ? 'Manual start (halt acknowledged)' : 'Manual start',
+        ...(opts?.acknowledgeHalt ? { acknowledge_halt: true } : {}),
+      }),
     onSuccess: () => {
       setShowCountdown(false);
+      setStartError(null);
+      setHaltFrom409(null);
       setTimeout(() => queryClient.invalidateQueries({ queryKey: ['state'] }), 100);
     },
-    onError: () => {
-      // Close the countdown modal so a rejected start (e.g. HTTP 409 while
-      // halted/flattening) cannot leave the modal stuck at zero.
+    onError: (err: any) => {
+      // Close the countdown modal so a rejected start cannot leave the modal
+      // stuck at zero — and SURFACE the refusal instead of swallowing it.
       setShowCountdown(false);
+      const data = err?.response?.data;
+      if (err?.response?.status === 409 && data?.halt_reason) {
+        setHaltFrom409(String(data.halt_reason));
+        setStartError(null);
+      } else {
+        setStartError(String(data?.error ?? err?.message ?? 'Start failed'));
+      }
       queryClient.invalidateQueries({ queryKey: ['state'] });
     },
   });
@@ -133,6 +156,34 @@ export function ControlSidebar() {
             </div>
           </div>
         </div>
+
+        {/* Latched safety halt: visible + acknowledgeable, never silent */}
+        {haltReason && !isRunning && (
+          <div className="mb-4 p-3 rounded-lg bg-red-500/10 border border-red-500/40 space-y-2">
+            <div className="text-[10px] font-bold uppercase tracking-wider text-red-300">
+              Safety halt latched
+            </div>
+            <p className="text-xs text-red-200/90 break-words">{haltReason}</p>
+            <p className="text-[10px] text-gray-400">
+              The engine refuses to trade until this is acknowledged. Investigate first —
+              this latch usually means the ledger and wallet disagreed.
+            </p>
+            <button
+              onClick={() => startMutation.mutate({ acknowledgeHalt: true })}
+              disabled={startMutation.isPending}
+              className="w-full py-2 rounded-lg font-semibold text-xs bg-red-500/20 border border-red-500/50 text-red-300 hover:bg-red-500/30 transition-all disabled:opacity-50"
+            >
+              {startMutation.isPending ? 'Starting…' : 'Acknowledge halt & start trading'}
+            </button>
+          </div>
+        )}
+
+        {/* Non-halt start failures: show the reason instead of silently reverting */}
+        {startError && (
+          <div className="mb-4 p-2 rounded-lg bg-amber-500/10 border border-amber-500/40">
+            <p className="text-xs text-amber-300 break-words">{startError}</p>
+          </div>
+        )}
 
         {/* Control Buttons */}
         {!isRunning ? (
@@ -263,7 +314,7 @@ export function ControlSidebar() {
 
       <CountdownModal
         isOpen={showCountdown}
-        onConfirm={() => startMutation.mutate()}
+        onConfirm={() => startMutation.mutate(undefined)}
         onCancel={() => setShowCountdown(false)}
         title="Starting Trading"
         message="Trading will begin in..."

@@ -252,9 +252,14 @@ export const configAPI = {
 
 export const controlAPI = {
   /**
-   * Start trading (main action to begin trading)
+   * Start trading (main action to begin trading).
+   * acknowledge_halt clears a latched safety halt (the API answers 409 with
+   * halt_reason until the operator explicitly acknowledges it).
    */
-  startTrading: async (request?: { reason?: string }): Promise<ControlStatus> => {
+  startTrading: async (request?: {
+    reason?: string;
+    acknowledge_halt?: boolean;
+  }): Promise<ControlStatus> => {
     const response = await apiClient.post<ApiResponse<ControlStatus>>('/control/start-trading', request);
     return response.data.data!;
   },
