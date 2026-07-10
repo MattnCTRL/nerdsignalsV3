@@ -282,6 +282,44 @@ describe('PositionManager.reduceLots lot selection', () => {
     expect(getLot(shallow).qty_remaining).toBeCloseTo(0.61, 9);
   });
 
+  it('explicit-ids consumes the sized lot even when the executed price is a hair below its gate threshold — ghost-lot regression (fill 2630)', () => {
+    // The incident numbers: lot cost 77.941, gate threshold ~78.077. Sized at
+    // mid 78.08 (clears), executed at bid 78.0735 (does not). The old
+    // sellable re-filter consumed NOTHING, settling the sell against the
+    // wallet and leaving a ghost lot; explicit ids must consume the lot.
+    const pm = new PositionManager(true);
+    const lot = seedLot({ qty: 0.641511, cost: 77.941 });
+    const sellFill = seedSellFill(0.641511, 78.0735);
+
+    const realizations = pm.reduceLots(sellFill, 78.0735, {
+      mode: 'explicit-ids',
+      lotIds: [lot],
+    });
+
+    expect(realizations.map((r) => r.lot_id)).toEqual([lot]);
+    expect(getLot(lot).status).toBe('CLOSED');
+    expect(getLot(lot).qty_remaining).toBe(0);
+  });
+
+  it('explicit-ids respects the given order and skips closed/unknown ids', () => {
+    const pm = new PositionManager(true);
+    const a = seedLot({ qty: 0.5, cost: 100 });
+    const b = seedLot({ qty: 0.5, cost: 102 });
+    const closed = seedLot({ qty: 0.5, cost: 101, status: 'CLOSED', qtyRemaining: 0 });
+    const sellFill = seedSellFill(0.75, 105);
+
+    const realizations = pm.reduceLots(sellFill, 105, {
+      mode: 'explicit-ids',
+      lotIds: [b, closed, 99999, a],
+    });
+
+    // b fully, then a partially; closed/unknown ids ignored
+    expect(realizations.map((r) => r.lot_id)).toEqual([b, a]);
+    expect(getLot(b).status).toBe('CLOSED');
+    expect(getLot(a).status).toBe('PARTIAL');
+    expect(getLot(a).qty_remaining).toBeCloseTo(0.25, 9);
+  });
+
   it('sellable-highest-cost-first consumes ONLY profit-gate-passing lots, priciest first', () => {
     const pm = new PositionManager(true);
     const cheap = seedLot({ qty: 1, cost: 100 });

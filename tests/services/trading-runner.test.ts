@@ -1055,9 +1055,11 @@ describe('Overnight failure replay (profit-aware trading)', () => {
 
     expect(h.executeTradeCalls).toHaveLength(1);
     expect(h.executeTradeCalls[0]!.side).toBe('SELL');
-    expect(h.executeTradeCalls[0]!.lotSelection).toMatchObject({
-      mode: 'sellable-highest-cost-first',
-    });
+    // Explicit lot ids: the runner passes the exact lots it sized against
+    // (highest-cost sellable first) so consumption cannot race the executed
+    // price and drop a borderline lot (the ghost-lot bug).
+    expect(h.executeTradeCalls[0]!.lotSelection).toMatchObject({ mode: 'explicit-ids' });
+    expect((h.executeTradeCalls[0]!.lotSelection as any).lotIds?.length).toBeGreaterThan(0);
 
     // The sell consumed ONLY the most expensive (83.4) lot — at a profit
     const realized = h.db

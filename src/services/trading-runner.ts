@@ -866,7 +866,12 @@ class TradingRunnerService {
           dustOvershootUsdc = remainderValue;
           notionalUsdc = sellableValue;
         }
-        lotSelection = { mode: 'sellable-highest-cost-first', minExitProfitPct, feeAllowancePct };
+        // Pass the EXACT lots this sizing decision is based on. Re-running
+        // the profit-gate filter at consumption time races the executed
+        // price: a lot that barely cleared the gate at the sizing mid can
+        // fail it at the executed bid, leaving the sell settled against the
+        // wallet with zero lots consumed (ghost lot -> reconciliation halt).
+        lotSelection = { mode: 'explicit-ids', lotIds: sellableLots.map((l) => l.id) };
       }
 
       if (notionalUsdc < this.config.execution.min_trade_usdc) {

@@ -90,11 +90,21 @@ export interface Realization {
  *   entire book is liquidated.
  */
 export interface LotSelection {
-  mode: 'cheapest-first' | 'sellable-highest-cost-first' | 'highest-cost-first';
+  mode: 'cheapest-first' | 'sellable-highest-cost-first' | 'highest-cost-first' | 'explicit-ids';
   /** Profit gate: minimum profit over cost basis, percent (sellable mode) */
   minExitProfitPct?: number;
   /** Profit gate: fee allowance, percent of notional (sellable mode) */
   feeAllowancePct?: number;
+  /**
+   * Exact lots to consume, in order ('explicit-ids' mode). The runner
+   * selects lots at DECISION time and the trader consumes exactly those:
+   * re-running a price-dependent filter at consumption time races the
+   * executed price — a lot that barely cleared the profit gate at the
+   * sizing mid dropped out at the executed bid, the sell settled against
+   * the wallet with zero lots consumed, and the ghost lot corrupted
+   * reconciliation (OVERSOLD_POSITION, 2026-07-07..09).
+   */
+  lotIds?: number[];
 }
 
 export class PositionManager {
@@ -196,22 +206,43 @@ export class PositionManager {
 
       // Select the lots this fill may consume, in consumption order.
       // Filter by simulation mode to ensure we only close lots from the same mode
-      const openLots =
-        lotSelection?.mode === 'sellable-highest-cost-first'
-          ? this.getSellableLots(
-              currentPrice,
-              lotSelection.minExitProfitPct ?? 0,
-              lotSelection.feeAllowancePct ?? 0
-            )
-          : (db
-              .prepare(`
-                SELECT l.* FROM lots l
-                INNER JOIN fills f ON l.opened_fill_id = f.id
-                WHERE l.status IN ('OPEN', 'PARTIAL')
-                  AND f.simulated = ?
-                ORDER BY l.avg_cost_per_base ${lotSelection?.mode === 'highest-cost-first' ? 'DESC' : 'ASC'}
-              `)
-              .all(this.simulationMode ? 1 : 0) as Lot[]);
+      let openLots: Lot[];
+      if (lotSelection?.mode === 'explicit-ids') {
+        // Consume exactly the lots the runner selected at decision time, in
+        // the given order. No price-dependent re-filtering here — that
+        // re-check is the race that created ghost lots.
+        const ids = lotSelection.lotIds ?? [];
+        const fetched =
+          ids.length === 0
+            ? []
+            : (db
+                .prepare(`
+                  SELECT l.* FROM lots l
+                  INNER JOIN fills f ON l.opened_fill_id = f.id
+                  WHERE l.id IN (${ids.map(() => '?').join(',')})
+                    AND l.status IN ('OPEN', 'PARTIAL')
+                    AND f.simulated = ?
+                `)
+                .all(...ids, this.simulationMode ? 1 : 0) as Lot[]);
+        const byId = new Map(fetched.map((l) => [l.id, l]));
+        openLots = ids.map((id) => byId.get(id)).filter((l): l is Lot => l !== undefined);
+      } else if (lotSelection?.mode === 'sellable-highest-cost-first') {
+        openLots = this.getSellableLots(
+          currentPrice,
+          lotSelection.minExitProfitPct ?? 0,
+          lotSelection.feeAllowancePct ?? 0
+        );
+      } else {
+        openLots = db
+          .prepare(`
+            SELECT l.* FROM lots l
+            INNER JOIN fills f ON l.opened_fill_id = f.id
+            WHERE l.status IN ('OPEN', 'PARTIAL')
+              AND f.simulated = ?
+            ORDER BY l.avg_cost_per_base ${lotSelection?.mode === 'highest-cost-first' ? 'DESC' : 'ASC'}
+          `)
+          .all(this.simulationMode ? 1 : 0) as Lot[];
+      }
 
       for (const lot of openLots) {
         if (remainingToSell <= 0) break;
